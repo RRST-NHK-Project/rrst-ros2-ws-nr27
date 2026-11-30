@@ -2,6 +2,8 @@
 
 今は**独ステ1ユニットの動作確認**の段階。機能は最小限にとどめる。
 
+制御の式・考えていること・この先のアイデア (引き継ぎ資料) は [CONTROL_MODEL.md](CONTROL_MODEL.md)。
+
 このパッケージは `nr27_br_hw_ctrl` → `br_dokusute` (2026-11-19)
 → `tr_dokusute` (2026-11-20、機体が TR と分かったため) と改名した。
 
@@ -21,7 +23,8 @@ TR の操舵の ESP32 は DEVICE_ID **205** (ros2can `generated_firmware/tr_dami
 
 | 分類 | ノード | 役割 |
 |---|---|---|
-| 入力 | `tr_joy_teleop` | PS4 → `cmd_vel` (R1を押している間だけ) |
+| 入力 | `tr_joy_teleop` | PS4 → `cmd_vel_raw` (R1を押している間だけ。launch で付け替え) |
+| 計算 | `tr_motion_profile` | `cmd_vel_raw` → `cmd_vel`。加速度とジャークに上限を付けた S 字で整形 (`jerk_limited_filter.hpp`) |
 | 計算 | `tr_swerve_kinematics` | `cmd_vel` → ステア角の目標・車輪速度の目標 (有限ステア) |
 | 計算 | `tr_pid` | 汎用PID+フィードフォワード。launchでremapして使う |
 | 計算 | `dob_node` | 外乱オブザーバ (独立。1ユニット試験では使わない。`odom`が要る) |
@@ -30,13 +33,14 @@ TR の操舵の ESP32 は DEVICE_ID **205** (ros2can `generated_firmware/tr_dami
 | センサ | `tr_photo_sensor` | 操舵の原点のフォトセンサ (serial_rx_205 の23番) → `photo_sensor/blocked`。確認用 |
 
 ```
-joy → cmd_vel → tr_swerve_kinematics ─ steer/angle_target → tr_steer_dm2325 ⇄ ros2can(205)
-                     ↑ steer/angle ───────────────────────────────┘
-                     └ drive/speed_target → tr_pid → drive/duty → tr_drive_735 ⇄ ros2can(駆動)
-                                              ↑ drive/speed ───────────┘
+joy → cmd_vel_raw → tr_motion_profile → cmd_vel → tr_swerve_kinematics ─ steer/angle_target → tr_steer_dm2325 ⇄ ros2can(205)
+                                                       ↑ steer/angle ───────────────────────────────┘
+                                                       └ drive/speed_target → tr_pid → drive/duty → tr_drive_735 ⇄ ros2can(駆動)
+                                                                                ↑ drive/speed ───────────┘
 ```
 
 - 起動は `ros2 launch tr_dokusute unit_test.launch.py` (ros2can を別ターミナルで先に起動)
+  - `profile:=off` で S 字 (`tr_motion_profile`) を外し、teleop の `cmd_vel` を運動学へそのまま渡す (既定は `profile:=scurve`)
 - 設定は `config/tr_dokusute.yaml` (ノード名がキー)
 - 計算の中身はROSに依存しない `swerve_kinematics.hpp/.cpp` に置き、gtestを書く
 - `common` で今使っているのは `common/PID.hpp` の `PIDController` (`tr_pid`。I 項だけに別の上限を付ける

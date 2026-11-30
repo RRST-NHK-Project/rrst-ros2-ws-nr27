@@ -1,4 +1,4 @@
-// ステア (DAMIAO DM2325 + DM3520 ESC) のハードウェアノード。
+// ステア (DAMIAO DM2325 ESC) のハードウェアノード。
 // ros2can MODE_DAMIAO のESP32 と serial_tx/rx でやりとりする。
 //
 //   sub  steer/angle_target (Float32)  ステア角の目標 [rad]

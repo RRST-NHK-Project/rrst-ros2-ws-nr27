@@ -7,6 +7,15 @@ tr_swerve_kinematics:
     module_y: 0.25       # 【仮置き】(左が+)
     steer_limit: 3.14159  # ステアの可動範囲 ±[rad] (配線ねじれ防止。pi/2以上)
 
+# 速度指令の S 字整形 (cmd_vel_raw -> cmd_vel)。tools/swerve_stack と同じ式
+tr_motion_profile:
+  ros__parameters:
+    accel_max: [1.5, 1.5, 3.0]  # 【仮置き】加速度の上限 [vx m/s^2, vy m/s^2, wz rad/s^2]
+    jerk_norm: 5.0       # 【仮置き】J/A [1/s]。各軸のジャーク上限は accel_max * jerk_norm
+    #                      (BR の比較で揺れが少なかった値。大きいほど速く、揺れやすい)
+    #                      0.5 m/s から止まるまで約 0.5 s (dv/A + A/J)
+    timeout: 0.5         # cmd_vel_raw がこの時間来なければ送るのをやめる [s]
+
 tr_steer_dm2325:
   ros__parameters:
     device_id: 205       # ros2can MODE_DAMIAO の DEVICE_ID (CAN線はDamiao専用)

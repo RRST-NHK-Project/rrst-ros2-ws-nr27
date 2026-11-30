@@ -27,6 +27,10 @@ add_executable(tr_swerve_kinematics src/tr_swerve_kinematics_node.cpp)
 target_link_libraries(tr_swerve_kinematics swerve_kinematics)
 ament_target_dependencies(tr_swerve_kinematics rclcpp geometry_msgs std_msgs)
 
+add_executable(tr_motion_profile src/tr_motion_profile_node.cpp)
+target_include_directories(tr_motion_profile PRIVATE include)
+ament_target_dependencies(tr_motion_profile rclcpp geometry_msgs)
+
 add_executable(tr_pid src/tr_pid_node.cpp)
 target_include_directories(tr_pid PRIVATE include)
 ament_target_dependencies(tr_pid rclcpp std_msgs common)
@@ -51,6 +55,7 @@ ament_target_dependencies(tr_photo_sensor rclcpp std_msgs)
 install(TARGETS
   tr_joy_teleop
   tr_swerve_kinematics
+  tr_motion_profile
   tr_pid
   dob_node
   tr_steer_dm2325
@@ -68,6 +73,8 @@ if(BUILD_TESTING)
   target_include_directories(test_damiao_slots PRIVATE include)
   ament_add_gtest(test_steer_homing test/test_steer_homing.cpp)
   target_include_directories(test_steer_homing PRIVATE include)
+  ament_add_gtest(test_jerk_limited_filter test/test_jerk_limited_filter.cpp)
+  target_include_directories(test_jerk_limited_filter PRIVATE include)
   ament_add_gtest(test_limited_pid test/test_limited_pid.cpp)
   target_include_directories(test_limited_pid PRIVATE include)
   ament_target_dependencies(test_limited_pid common)
