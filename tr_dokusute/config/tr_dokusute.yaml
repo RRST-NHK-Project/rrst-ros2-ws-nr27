@@ -1,52 +1,86 @@
 # NR27 TR 独ステ1ユニットの試験用設定 (ノード名がキー)
 # 【仮置き】と書いた値は実機で必ず合わせること。
+#
+# ===== 2026-11-30 実機(SOKI基板)に合わせた変更 =====
+# 元の値は tr_dokusute.yaml.orig にある。変えた理由:
+#  ・ESP32の割り当てが違う: 操舵=204 / 駆動=205 (元は操舵205 / 駆動1)
+#  ・駆動基板が MES ではなく SOKI。MD/ENCのスロット番号が違う
+#  ・操舵の歯車比が実測で 20:70 = 3.5 と判明 (元は1.0の【仮置き】)
+#  ・フォトセンサが未配線のため home_on_start を false にしてある
+# =====================================================
 
 tr_swerve_kinematics:
   ros__parameters:
     module_x: 0.25       # 【仮置き】ロボット中心からの位置 [m] (前が+)
     module_y: 0.25       # 【仮置き】(左が+)
-    steer_limit: 3.14159  # ステアの可動範囲 ±[rad] (配線ねじれ防止。pi/2以上)
+    # ステアの可動範囲 ±[rad, ステア軸]。pi/2以上にすること
+    # (候補はpiおきなので、範囲内に必ず1つ入るため。swerve_kinematics.hpp)
+    # 2026-11-30: 初回実機のため pi/2 (±90°) にした。±90°あれば
+    # 「180°反転+車輪逆転」でどの向きも作れる。機械の可動範囲を測ったら広げる。
+    # 歯車比3.5なので DM出力軸では ±5.50rad (ファームの上限±12radの内側)。
+    steer_limit: 1.5708
 
 tr_steer_dm2325:
   ros__parameters:
-    device_id: 205       # ros2can MODE_DAMIAO の DEVICE_ID (CAN線はDamiao専用)
-    #                      TR の操舵の ESP32 (ros2can generated_firmware/tr_damiao_205)。BR は 201
-    motor_index: 0       # config.hpp の DAMIAO_MOTORS の行 (0始まり)。tr_damiao_205 は1行目が操舵
-    gear_ratio: 1.0      # 【仮置き】出力軸→ステア軸の減速比。直結なら1.0
-    sign: 1              # 【仮置き】DMの+回転でステアが反時計回りなら1、逆なら-1
+    # 2026-11-30: 205→204。このPCの実機は 操舵=soki_damiao_tr_204 (MODE_DAMIAO)、
+    # 205 は駆動のCANホスト(soki_dc_tr_205)。README の 205 とは割り当てが違う。
+    device_id: 204
+    motor_index: 0       # DAMIAO_MOTORS の1行目 = 操舵 (ESC_ID 1 / MST 0x21)
+    # 2026-11-30: 実測の歯車 20:70 → 減速比 3.5 (BR独ステは13:49=3.77)
+    gear_ratio: 3.5
+    sign: 1              # 【要実機確認】DMの+回転でステアが反時計回りなら1
     offset_rad: 0.0      # 車輪が前を向くときのDM位置 [rad, 出力軸]
     #                      ros2 service call /steer/set_zero std_srvs/srv/Trigger
-    #                      で今の向きを登録できる (値はログに出る。保存はされない)
-    vel_limit: 5.0       # 移動速度の上限 [rad/s, 出力軸] 初回は控えめ (ファーム上限45.6)
-    # 原点合わせ (起動直後に自動。やり直し: ros2 service call /steer/home std_srvs/srv/Trigger)
-    # 操舵を回してフォトセンサのフラグを往復で探し、フラグの中心を原点にする
-    home_on_start: true  # false なら原点合わせをせず offset_rad を使う
+    vel_limit: 2.0       # 2026-11-30: 初回実機のため 5.0→2.0 に下げた [rad/s, 出力軸]
+
+    # ---- 原点合わせ ----
+    # 2026-11-30: フォトセンサが未配線(ENC1/ENC2の4本とも反応せず)のため false。
+    # 配線が直ったら true に戻すこと。false の間は offset_rad を使うので、
+    # 車輪を手で前に揃えてから /steer/set_zero を呼ぶ。
+    home_on_start: false
     flag_arc_mm: 64.01   # フラグ (センサを遮る円弧) の長さ [mm]
     flag_diameter_mm: 163.0  # フラグが付いている円の直径 [mm] → 幅 45°
-    flag_center_rad: 0.0  # 【仮置き】フラグの中心にいる時のステア角 [rad] (前 = 0、反時計回り +)
-    homing_vel: 1.0      # 原点合わせの速さ [rad/s, 出力軸] (約57°/s)
+    flag_center_rad: 0.0  # 【仮置き】フラグの中心にいる時のステア角 [rad]
+    homing_vel: 1.0      # 原点合わせの速さ [rad/s, 出力軸]。ステア軸では約16°/s
     homing_direction: 1  # 最初に回す向き (+1 / -1)
-    homing_sweep_turns: 1.3  # フラグを探して回す最大量 [周, ステア軸]
+    # 2026-11-30: 1.3→0.4。ノードは sweep = gear_ratio * 2pi * turns [rad, 出力軸]
+    # で計算し、|位置 + sweep| が 12.0rad を超えると「探す範囲が位置の上限を
+    # 超える」で失敗する (tr_steer_dm2325_node.cpp kHomingPositionLimit)。
+    # 歯車比3.5では 1.3周 = 28.6rad で即失敗する。0.4周 = 8.80rad なら収まる
+    # (ステア軸で144°ぶん)。原点合わせの前に、操舵を手でおおよそ中央にしておくこと。
+    homing_sweep_turns: 0.4
     homing_width_tolerance: 0.3  # 測ったフラグ幅の許容誤差 (割合)
     homing_timeout: 30.0  # [s]
 
 tr_drive_735:
   ros__parameters:
-    device_id: 1         # 【仮置き】ros2can CAN_HOST の DEVICE_ID
-    tx_slot: 0           # MES基板 MD1 (ノード番号*5+0)
-    rx_slot: 1           # MES基板 ENC1 (ノード番号*5+1)
+    # 2026-11-30: 1→205。駆動のCANホストは soki_dc_tr_205 (MODE_CAN_HOST)
+    device_id: 205
+    # 2026-11-30: MES基板ではなく SOKI基板なのでスロットが違う。
+    #   SOKI の CanIoRxData: 0=SERVO1 1=SERVO2 2=SERVO3 3=MD1 4=MD2
+    #   SOKI の CanIoTxData: 0=SW1 1=SW2 2=SW3 3=ENC1 4=ENC2
+    #   index = ノード番号*5 + local。このホストは node0 なのでそのまま。
+    tx_slot: 3           # SOKI MD1 (ENC1ポートに転用。ENC1_MD=1)
+    # ENC1 は MD1 に使っているのでエンコーダは読めない。ENC2 が空いている。
+    # 【要確認】マブチ735 にエンコーダが付いているか。無ければ常に0が来るので
+    # drive/speed は0のまま。tr_pid は kff のフィードフォワードだけで動く。
+    rx_slot: 4           # SOKI ENC2
     wheel_radius: 0.05   # 【仮置き】[m]
-    counts_per_rev: 1024.0  # 【仮置き】車輪1回転のENCカウント (PCNTは1逓倍)
-    duty_sign: 1         # 【仮置き】+dutyで前進なら1
+    counts_per_rev: 1024.0  # 【仮置き】車輪1回転のENCカウント
+    duty_sign: 1         # 【要実機確認】+dutyで前進なら1。
+    #                      MDD20Aは「PWM=High かつ DIR=High → Backward」なので
+    #                      前後が逆なら -1 にするか、モータ線M1A/M1Bを入れ替える
     encoder_sign: 1      # 【仮置き】前進でカウントが増えるなら1
-    duty_max: 255.0      # MD_PWM_MAX (8bit)
+    # 2026-11-30: 255→60。初回実機のため約24%に制限
+    duty_max: 60.0
 
 # 駆動の速度制御 (setpoint=drive/speed_target, measurement=drive/speed, output=drive/duty)
 tr_pid:
   ros__parameters:
-    kff: 127.5           # 【仮置き】目標速度1 m/s あたりのduty (= 255 / 最高速度2.0m/s)
-    kp: 0.0              # 初めは0 (フィードフォワードだけ)。エンコーダが合ってから上げる
+    kff: 127.5           # 【仮置き】目標速度1 m/s あたりのduty
+    kp: 0.0              # 初めは0 (フィードフォワードだけ)
     ki: 0.0
     kd: 0.0
-    integral_limit: 50.0  # 【仮置き】I 項の上限 [duty]。引っかかって溜まった I 項で飛び出さないように
-    output_limit: 255.0
+    integral_limit: 50.0
+    # 2026-11-30: 255→60。tr_drive_735 の duty_max と合わせる
+    output_limit: 60.0
