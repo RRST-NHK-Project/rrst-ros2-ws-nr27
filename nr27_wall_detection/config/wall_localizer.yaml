@@ -1,0 +1,26 @@
+# wall_localizer_node（BR。UST-30LX を床から 70 mm）。式と考え方は include/nr27_wall_detection/map_matcher.h
+wall_localizer:
+  ros__parameters:
+    scan_topic: scan
+    map_frame: map
+    base_frame: base_link
+    # 地図の線。dev_ws の sdf_to_vector_map.py --z 0.08 --skip-tilted で作ったもの（床板 10 mm ＋ 70 mm。
+    # ランプは入れない。作り方は dev_ws の docs/field.md）。空ならパッケージの maps/ のもの
+    # map_lines_file: ""
+    range_min: 0.30          # 自分の車輪・車台を拾わない距離【仮置き】
+    range_max: 12.0
+    # 壁を抜き出す（逐次 RANSAC）
+    ransac_iterations: 200
+    inlier_threshold: 0.04
+    min_inliers: 15
+    min_segment_length: 0.30
+    max_candidates: 8
+    # 対応づけ：事前の位置から見た「見えるはずの線」との差のゲート【仮置き】
+    gate_angle_deg: 8.0
+    gate_distance: 0.20
+    overlap_margin: 0.20
+    # 重み（UST の 1 点のばらつき・地図と取り付けの誤差）
+    sigma_range: 0.02
+    sigma_map_distance: 0.01
+    sigma_map_angle_deg: 0.3
+    unobserved_variance: 10000.0
