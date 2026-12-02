@@ -13,7 +13,7 @@ infinite_ctrl_node : BRの独立ステアリング(独ステ)1ユニットをPS4
 ■ パラメータ
   use_drive         : 駆動も使うか(既定 true。false = 操舵だけ。駆動には脱力だけを送る)
   origin_offset_deg : 原点センサーがONになる所の車輪の向き[°](前 = 0、右 = +90。既定 0)
-  drive_coupling    : 操舵と駆動のつながりの打ち消し(下の説明。既定 −1.0。0 = 打ち消さない)
+  drive_coupling    : 操舵と駆動のつながりの打ち消し(下の説明。既定 −0.68(V2)。0 = 打ち消さない)
 
 ■ 操作
   R1を押している間だけ動く(離すと2台とも脱力)。起動直後とE-STOPの後は、R1を一度離して押し直す。
@@ -55,13 +55,15 @@ infinite_ctrl_node : BRの独立ステアリング(独ステ)1ユニットをPS4
   (遅れを測ったら kOriginDelaySec に入れると、その分を引いて直す)。反対の端は幅を出すだけ。
 
 ■ 操舵と駆動のつながりの打ち消し(drive_coupling)
-  駆動の軸は操舵の回転軸の中を通っている(DM-S3519 → 上の歯車2枚(1:1) → 縦の軸 → 傘歯車 → 23:33 → 車輪)。
+  駆動の軸は操舵の回転軸の中を通っている(DM-S3519 → 上の歯車 50:34 → 縦の軸 → 23:33 → 車輪)。
   そのため、駆動のモータが止まっていても、旋回部が回ると車輪が回ってしまう。
   打ち消すには縦の軸を旋回部と同じ速さで回せばよいので、駆動モータに
     「車輪の向きが変わる速さ[rad/s] × drive_coupling」
-  を足して送る(大きさは上の歯車が1:1なので 1.0)。
-  向きの決め方: 車輪を浮かせて drive_coupling:=1.0 で操舵だけ回し、車輪がほぼ止まっていれば +1.0、
-  0 の時より大きく回るなら −1.0(このユニットは −1.0)。
+  を足して送る。大きさは上の歯車の比 34/50 = 0.68(縦の軸はモータの50/34倍で回るので、モータはその分少なくてよい)。
+  23:33 の比には関係しない。
+  向き: V1(上の歯車が1:1)は実機で −1.0 と確かめた。V2も上の歯車が1段のかみ合いで同じ並びなので、向きは同じ −、
+  既定は −0.68(V2では実機でまだ確かめていない)。確かめ方: 車輪を浮かせて操舵だけ回し、車輪がほぼ止まっていれば正しい。
+  0 の時より大きく回るなら向きが逆(+0.68 にする)。
   操舵が止まって kCouplingHoldSec たつと駆動は脱力に戻る。原点合わせの間は打ち消さない。
   ドライバは「R2の分 + 打ち消しの分」の合計を kDriverLimitRadps で切るので、合計が上限を超えそうな時は
   R2の分を下げて打ち消しを優先する(速く走りながら操舵を回す時だけ、少し遅くなる)。
@@ -269,7 +271,7 @@ public:
             RCLCPP_WARN(get_logger(), "駆動(DM3519)も使います。車輪を浮かせ、すぐ止められるようにしてください");
         }
         origin_offset_rad_ = declare_parameter<double>("origin_offset_deg", 0.0) * M_PI / 180.0;
-        drive_coupling_ = declare_parameter<double>("drive_coupling", -1.0);
+        drive_coupling_ = declare_parameter<double>("drive_coupling", -kDriveTopGear);
         if (use_drive_ && drive_coupling_ != 0.0) {
             RCLCPP_WARN(get_logger(), "操舵と駆動のつながりを打ち消します(drive_coupling=%+.2f)。"
                                       "操舵だけ回している時も駆動に力が出ます",
@@ -1129,7 +1131,7 @@ private:
     bool steer_reverse_{false};                              // 車輪を逆転させているか
     double drive_cmd_{0.0};                                  // R2による駆動の速度[rad/s](加速度制限後。打ち消しは含まない)
     double drive_out_{0.0};                                  // 実際に駆動へ送っている速度[rad/s](drive_cmd_ + 打ち消し)
-    double drive_coupling_{-1.0};                            // パラメータ drive_coupling(操舵と駆動のつながりの打ち消し)
+    double drive_coupling_{-kDriveTopGear};                  // パラメータ drive_coupling(操舵と駆動のつながりの打ち消し)
     double coupling_cmd_{0.0};                               // 打ち消しの量[駆動モータ rad/s]
     std::chrono::steady_clock::time_point coupling_until_{}; // この時刻まで打ち消しのため駆動を有効にする
     bool use_drive_{true};                                   // パラメータ use_drive(false = 操舵だけ)

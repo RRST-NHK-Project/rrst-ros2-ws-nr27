@@ -23,9 +23,13 @@ namespace Infinite_Zakisute {
 // 指令を送る周期(PUBLISH_RATE_MS)・スティックのデッドゾーン(DEADZONE_L)・ESP32のDEVICE_ID(RX_DEVICE_ID)・
 // PS4のボタンの番号は、チームのテンプレートに合わせて infinite_ctrl_node.cpp の先頭の #define にある。
 
-// 歯車の比(モータ側の歯数 : 車輪側の歯数)。モータの値 = 車輪の値 × 比
-constexpr double kSteerGear = 49.0 / 13.0; // 操舵 13:49。モータが約3.77回転で車輪の向きが1回転
-constexpr double kDriveGear = 33.0 / 23.0; // 駆動 23:33。モータが約1.43回転で車輪が1回転
+// 歯車の比(V2、2026-12-02)。モータの値 = 車輪の値 × 比
+//   操舵: モータ → ギア1(13枚) → ギア2(49枚) → ターンテーブル(V1と同じ)
+//   駆動: モータ → ギア1(50枚) → ギア2(34枚、縦の軸) → ギア3(23枚) → ギア4(33枚) → 車輪
+//         (V1はギア1・2が同じ歯数(1:1)で、駆動は 23:33 だけだった)
+constexpr double kSteerGear = 49.0 / 13.0;                 // 操舵 13:49。モータが約3.77回転で車輪の向きが1回転
+constexpr double kDriveTopGear = 34.0 / 50.0;              // 駆動の上の歯車 50:34(モータ → 縦の軸)。縦の軸はモータの約1.47倍の速さ
+constexpr double kDriveGear = kDriveTopGear * 33.0 / 23.0; // 駆動 全体。モータが約0.976回転で車輪が1回転
 // 駆動モータ DM-S3519-1EC は中に減速機(3591/187 ≒ 19.2)がある。速度は出口の値で返ってくるが、
 // 位置は中の回転子の値で返ってくる(車輪1回転で位置が約178rad変わる)。
 // ログに出す駆動の位置は、これで割って出口の値に直す(制御には位置を使っていない)。
@@ -42,16 +46,17 @@ constexpr double kDriveAccelMps2 = 1.5; // 加速度の上限[m/s^2]
 // (超えた分はドライバで切られ、R2の奥の方が効かなくなるため)。ドライバの上限を上げたら、ここも変える。
 // ドライバ(damiao_ctrl.yaml の max_vel_per_motor)とESP32のファームの上限は40。それを超えないこと。
 constexpr double kDriverLimitRadps = 40.0;
-// 1.5m/s → 車輪 37.5rad/s → モータ 53.8rad/s だが、今はドライバの上限 25.0rad/s(≒0.70m/s)で止まる
+// 1.5m/s → 車輪 37.5rad/s → モータ 36.6rad/s。ドライバの上限 40.0rad/s より下なので、1.5m/s まで出る
+// (ドライバの上限 40rad/s は車輪で約1.64m/s)
 constexpr double kDriveMaxRadps =
     std::min(kDriveMaxMps / kWheelRadiusM * kDriveGear, kDriverLimitRadps);        // 駆動モータの最高速度[rad/s]
-constexpr double kDriveAccelRadps2 = kDriveAccelMps2 / kWheelRadiusM * kDriveGear; // ≒53.8rad/s^2
+constexpr double kDriveAccelRadps2 = kDriveAccelMps2 / kWheelRadiusM * kDriveGear; // ≒36.6rad/s^2
 // 操舵(モータの出力軸の値)
 constexpr double kSteerLimitRad = 11.5; // 操舵モータの目標の範囲[rad](±12radより少し内側)
                                         // → 車輪の向きでは ±11.5 ÷ 3.77 ≒ ±3.05rad(±175°)
 // 操舵(車輪の向きの値)
 // 車輪の向きを変える速さの上限は、damiao_driver_node のモータ1の上限(45.6rad/s)の何割かで決める
-// 80% = モータ36.5rad/s = 車輪の向き約9.7rad/s(約554°/秒)。打ち消しの分も最大で約9.7rad/sになる
+// 50% = モータ22.8rad/s = 車輪の向き約6.0rad/s(約347°/秒)。打ち消しの分は最大で約4.1rad/s(× 0.68)になる
 constexpr double kSteerDriverLimitRadps = 45.6; // damiao_driver_node のモータ1の速度の上限[rad/s]
 constexpr double kSteerSpeedRatio = 0.50;       // その何割で回すか
 constexpr double kSteerSpeedRadps =
