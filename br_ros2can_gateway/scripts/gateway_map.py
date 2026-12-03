@@ -15,7 +15,10 @@ s [m/s]）と、ros2can の `serial_tx_[ID]`・`serial_rx_[ID]`（Int16 × 24）
 符号と向き:
   - モータ位置 [rad] = zero + sign * steer.gear * δ
     （zero は原点取得時に決まるモータ位置。電源投入時が 0 のため原点を取ったノードが渡す）
-  - 出力軸の速さ [rad/s] = sign * s / wheel_radius * drive.gear
+  - 出力軸の速さ [rad/s] = sign * s / wheel_radius * (top_gear * bevel_gear) + 打ち消し
+  - 打ち消し [rad/s]     = coupling * top_gear * (ステアの帰還の速さ [モータ側] / steer.gear)
+    （駆動の軸が操舵の回転軸の中を通っているので、操舵だけ回しても車輪が転がる。足して止める。
+    生のモータの向きで決まり、sign をどう決めても変わらない。2026-12-02）
 
 使い方:
   python3 br_ros2can_gateway/scripts/gateway_map.py
@@ -43,10 +46,12 @@ INT16_MIN, INT16_MAX = -32768, 32767
 MIN_RATE_HZ = 50.0      # ros2can の tx_watchdog_sec（0.2 s）に対して 10 周期分
 TOP = (
     'rate_hz', 'cmd_timeout', 'fb_timeout', 'wheel_radius', 'drive', 'steer',
-    'runaway', 'devices', 'motors', 'inputs', 'input_rules', 'provisional',
+    'runaway', 'stall', 'devices', 'motors', 'inputs', 'input_rules', 'provisional',
 )
 # 暴走の見張りで「ほぼ 0」とみなす速さ [rad/s、出力軸]（DM3519 の低速時の読みばらつきより大きく取る）
 RUNAWAY_ZERO = 1.0
+# 打ち消しがこれ未満なら足さない [rad/s、出力軸]（止まっているときに帰還の揺れで車輪を揺らさない。br_swervedrive と同じ値）
+COUPLING_MIN = 0.05
 INPUT_KEYS = ('start', 'team', 'estop', 'freeze', 'photo', 'enc')
 SWITCH_KEYS = ('start', 'team', 'estop', 'freeze')  # スイッチ入力の口（[ノード, SW番号]）
 # 入力用 ESP32（MODE_CAN_HOST）の帰還配列。device_profiles.make_can_host_profile の既定:
@@ -66,6 +71,7 @@ class Motor:
     index: int
     sign: int
     home: float = 0.0   # ステアのみ：フォトセンサが切り替わる位置のステア角 [rad]
+    coupling: int = 0   # 駆動のみ：干渉の打ち消しの向き（+1・-1、0 は打ち消さない）
 
 
 @dataclass(frozen=True)
@@ -76,8 +82,10 @@ class Map:
     cmd_timeout: float
     fb_timeout: float
     wheel_radius: float
-    drive_gear: float
+    drive_top_gear: float       # 出力軸の回転 ÷ 縦の軸の回転
+    drive_bevel_gear: float     # 縦の軸の回転 ÷ 車輪の回転
     drive_vel_max: float
+    drive_start_accel: float    # 駆動が全部有効になった後、周速の上限を上げる速さ [m/s^2]
     steer_gear: float
     steer_vel_limit: float
     steer_pos_limit: object     # None は範囲なし [rad]
@@ -85,6 +93,9 @@ class Map:
     runaway_over: float
     runaway_hold: float
     runaway_shrink: float
+    stall_torque: float         # [N·m、出力軸]
+    stall_vel: float            # [rad/s、出力軸]
+    stall_hold: float           # [s]
     dev_steer: int
     dev_drive: int
     dev_inputs: int
@@ -104,6 +115,11 @@ class Map:
         """モジュール数."""
         return len(self.steer)
 
+    @property
+    def drive_gear(self):
+        """出力軸の回転 ÷ 車輪の回転."""
+        return self.drive_top_gear * self.drive_bevel_gear
+
 
 def _keys(path, where, d, allowed, required=None):
     unknown = sorted(set(d) - set(allowed))
@@ -114,18 +130,21 @@ def _keys(path, where, d, allowed, required=None):
         raise ValueError(f'{path}: {where} に足りないキー {missing}')
 
 
-def _motors(path, role, rows, with_home):
-    allowed = ('module', 'index', 'sign') + (('home',) if with_home else ())
+def _motors(path, role, rows, extra):
+    """motors.<role> の行を読む。extra はその役だけの列名（ステアは home、駆動は coupling）."""
     out = []
     for r in rows:
-        _keys(path, f'motors.{role}', r, allowed)
+        _keys(path, f'motors.{role}', r, ('module', 'index', 'sign', extra))
         if r['sign'] not in (1, -1):
             raise ValueError(f"{path}: motors.{role} の sign は 1 か -1（{r['sign']}）")
+        if r.get('coupling', 0) not in (1, -1, 0):
+            raise ValueError(
+                f"{path}: motors.{role} の coupling は 1・-1・0（{r['coupling']}）")
         if not 0 <= int(r['index']) < MAX_MOTORS:
             raise ValueError(
                 f"{path}: motors.{role} の index は 0〜{MAX_MOTORS - 1}（{r['index']}）")
         out.append(Motor(int(r['module']), int(r['index']), int(r['sign']),
-                         float(r.get('home', 0.0))))
+                         float(r.get('home', 0.0)), int(r.get('coupling', 0))))
     if len(out) > MAX_MOTORS:
         raise ValueError(f'{path}: motors.{role} が {len(out)} 台。ESP32 1台に {MAX_MOTORS} 台まで')
     if len({m.index for m in out}) != len(out):
@@ -143,9 +162,14 @@ def load(path=None, **override):
         d = yaml.safe_load(f) or {}
     d.update(override)
     _keys(path, '表', d, TOP)
-    _keys(path, 'drive', d['drive'], ('gear', 'vel_max'))
+    if 'gear' in d['drive']:
+        raise ValueError(
+            f'{path}: drive.gear は使わない。V2 のギア（2026-12-02）から top_gear と bevel_gear に分けた'
+            '（V1 は top_gear 1.0・bevel_gear 1.434783）')
+    _keys(path, 'drive', d['drive'], ('top_gear', 'bevel_gear', 'vel_max', 'start_accel'))
     _keys(path, 'steer', d['steer'], ('gear', 'vel_limit', 'pos_limit'))
     _keys(path, 'runaway', d['runaway'], ('reverse_diff', 'over_speed', 'hold', 'shrink'))
+    _keys(path, 'stall', d['stall'], ('torque', 'vel', 'hold'))
     _keys(path, 'devices', d['devices'], ('steer', 'drive', 'inputs'))
     _keys(path, 'motors', d['motors'], ('steer', 'drive'))
     _keys(path, 'inputs', d['inputs'], INPUT_KEYS)
@@ -166,23 +190,29 @@ def load(path=None, **override):
     m = Map(
         rate_hz=float(d['rate_hz']), cmd_timeout=float(d['cmd_timeout']),
         fb_timeout=float(d['fb_timeout']), wheel_radius=float(d['wheel_radius']),
-        drive_gear=float(d['drive']['gear']), drive_vel_max=float(d['drive']['vel_max']),
+        drive_top_gear=float(d['drive']['top_gear']),
+        drive_bevel_gear=float(d['drive']['bevel_gear']),
+        drive_vel_max=float(d['drive']['vel_max']),
+        drive_start_accel=float(d['drive']['start_accel']),
         steer_gear=float(d['steer']['gear']), steer_vel_limit=float(d['steer']['vel_limit']),
         steer_pos_limit=None if lim is None else float(lim),
         runaway_diff=float(d['runaway']['reverse_diff']),
         runaway_over=float(d['runaway']['over_speed']),
         runaway_hold=float(d['runaway']['hold']), runaway_shrink=float(d['runaway']['shrink']),
+        stall_torque=float(d['stall']['torque']), stall_vel=float(d['stall']['vel']),
+        stall_hold=float(d['stall']['hold']),
         dev_steer=int(d['devices']['steer']), dev_drive=int(d['devices']['drive']),
         dev_inputs=int(d['devices']['inputs']),
-        steer=_motors(path, 'steer', d['motors']['steer'], True),
-        drive=_motors(path, 'drive', d['motors']['drive'], False),
+        steer=_motors(path, 'steer', d['motors']['steer'], 'home'),
+        drive=_motors(path, 'drive', d['motors']['drive'], 'coupling'),
         inputs=dict(d['inputs']), team_on=rules['team_on'], estop_on=int(rules['estop_on']),
         freeze_on=int(rules['freeze_on']), input_debounce=float(rules['debounce']),
         input_lost=rules['lost'], provisional=tuple(d.get('provisional') or ()),
     )
-    for name in ('rate_hz', 'cmd_timeout', 'fb_timeout', 'wheel_radius', 'drive_gear',
-                 'drive_vel_max', 'steer_gear', 'steer_vel_limit', 'runaway_diff',
-                 'runaway_over', 'runaway_hold', 'runaway_shrink'):
+    for name in ('rate_hz', 'cmd_timeout', 'fb_timeout', 'wheel_radius', 'drive_top_gear',
+                 'drive_bevel_gear', 'drive_vel_max', 'drive_start_accel', 'steer_gear',
+                 'steer_vel_limit', 'runaway_diff', 'runaway_over', 'runaway_hold',
+                 'runaway_shrink', 'stall_torque', 'stall_vel', 'stall_hold'):
         if not getattr(m, name) > 0:
             raise ValueError(f'{path}: {name} は正の値にする（{getattr(m, name)}）')
     if m.rate_hz < MIN_RATE_HZ:
@@ -210,6 +240,11 @@ def load(path=None, **override):
         raise ValueError(f'{path}: ステアと駆動は同じ台数で、2モジュール以上要る')
     if m.drive_vel_max / VEL_LSB > INT16_MAX or m.steer_vel_limit / VEL_LSB > INT16_MAX:
         raise ValueError(f'{path}: 速さの上限がスロット（0.01 rad/s × 32767）に入らない')
+    top = m.drive_top_gear * m.steer_vel_limit / m.steer_gear
+    if top >= m.drive_vel_max:
+        raise ValueError(
+            f'{path}: 打ち消しの最大 {top:.1f} rad/s が drive.vel_max {m.drive_vel_max:g} 以上'
+            '（ステアを回すだけで走れなくなる）')
     if m.steer_pos_limit is not None:
         if m.steer_pos_limit / POS_LSB > INT16_MAX:
             raise ValueError(f'{path}: steer.pos_limit がスロット（0.001 rad × 32767）に入らない')
@@ -360,6 +395,30 @@ def motor_to_wheel(m, mot, w):
     return mot.sign * w / m.drive_gear * m.wheel_radius
 
 
+def coupling_rate(m, mot, steer_vel):
+    """
+    操舵の回転で車輪が転がらないように駆動へ足す速さ [rad/s、出力軸] を返す.
+
+    steer_vel はステアの帰還の速さ [rad/s、モータ側]。指令の差分は使わない：目標は段で変わるのに
+    軸は ESC が台形で動かすので、動く前に打ち消しが出てしまう（2026-12-02、計算で比べた）。
+    """
+    return mot.coupling * m.drive_top_gear * steer_vel / m.steer_gear
+
+
+def drive_target(m, mot, run, steer_vel):
+    """
+    走行分 run [rad/s、出力軸] に打ち消しを足した速度目標と、走行分を下げたかを返す.
+
+    合計が上限を超えるときは走行分を下げる。打ち消しを切ると車輪の回転がずれるため（br_swervedrive と同じ）。
+    """
+    c = coupling_rate(m, mot, steer_vel)
+    if abs(c) < COUPLING_MIN:
+        c = 0.0
+    lim = m.drive_vel_max
+    cut = max(-lim - c, min(lim - c, run))
+    return cut + c, cut != run
+
+
 def steer_target(m, mot, delta, pos_now, zero):
     """
     ステア角目標 δ [rad] からモータ位置目標 [rad] と状態印 (tgt, flag) を計算する.
@@ -386,11 +445,12 @@ def steer_target(m, mot, delta, pos_now, zero):
     return max(-lim, min(lim, pos_now)), 'range'
 
 
-def encode_run(m, deltas, speeds, steer_pos, zeros):
+def encode_run(m, deltas, speeds, steer_pos, zeros, steer_vel=None):
     """
     走行指令を {デバイス ID: 24スロット} と印一覧 [(module, flag)] に変換する.
 
     deltas [rad]・speeds [m/s] はモジュール番号順、steer_pos・zeros は展開済み位置 [rad]。
+    steer_vel はステアの帰還の速さ [rad/s、モータ側]（None は全部 0＝打ち消し無し）。
     """
     out, flags = _blank(m), []
     flips = set()
@@ -405,18 +465,23 @@ def encode_run(m, deltas, speeds, steer_pos, zeros):
             MODE_POS, to_int16(tgt / POS_LSB)[0],
             to_int16(m.steer_vel_limit / VEL_LSB)[0],
         ]
-    for mot, s in zip(m.drive, speeds):
-        w = wheel_to_motor(m, mot, -s if mot.module in flips else s)
-        if abs(w) > m.drive_vel_max:
-            w = math.copysign(m.drive_vel_max, w)
+    for mot, s, sv in zip(m.drive, speeds, steer_vel or [0.0] * m.n):
+        run = wheel_to_motor(m, mot, -s if mot.module in flips else s)
+        w, clipped = drive_target(m, mot, run, sv)
+        if clipped:
             flags.append((mot.module, 'clip'))
         o = mot.index * PER_MOTOR
         out[m.dev_drive][o:o + 2] = [MODE_VEL, to_int16(w / VEL_LSB)[0]]
     return out, flags
 
 
-def encode_hold(m, steer_pos):
-    """フリーズ指令を作る：駆動は速度 0、ステアは現在位置を保持する（dev_ws の決定事項60）."""
+def encode_hold(m, steer_pos, steer_vel=None):
+    """
+    フリーズ指令を作る：駆動は速度 0、ステアは steer_pos を保持する（dev_ws の決定事項60）.
+
+    steer_pos は保ち始めたときの位置を渡し続ける（毎周期いまの読みに替えると、読みの遅れの分だけ往復し続ける）。
+    止まりかけのステアの分で車輪が転がらないよう、駆動には打ち消しだけを送る（steer_vel は encode_run と同じ）。
+    """
     out = _blank(m)
     lim = m.steer_pos_limit
     for mot, pos in zip(m.steer, steer_pos):
@@ -427,9 +492,10 @@ def encode_hold(m, steer_pos):
             MODE_POS, to_int16(pos / POS_LSB)[0],
             to_int16(m.steer_vel_limit / VEL_LSB)[0],
         ]
-    for mot in m.drive:
+    for mot, sv in zip(m.drive, steer_vel or [0.0] * m.n):
         o = mot.index * PER_MOTOR
-        out[m.dev_drive][o:o + 2] = [MODE_VEL, 0]
+        w, _ = drive_target(m, mot, 0.0, sv)
+        out[m.dev_drive][o:o + 2] = [MODE_VEL, to_int16(w / VEL_LSB)[0]]
     return out
 
 
@@ -439,7 +505,7 @@ def encode_relax(m):
 
 
 def drive_targets(m, frames):
-    """送信フレームから駆動の速度目標 [rad/s, 出力軸] をモジュール番号順で取り出す."""
+    """送信フレームから駆動の速度目標（打ち消し込み） [rad/s, 出力軸] をモジュール番号順で取り出す."""
     fr = frames[m.dev_drive]
     return [fr[mot.index * PER_MOTOR + 1] * VEL_LSB for mot in m.drive]
 
@@ -491,6 +557,7 @@ def module_state(m, dec, steer_totals, zeros):
     """
     帰還から /drive/module_state 用の (δ の列 [rad], s の列 [m/s]) を組み立てる.
 
+    s は駆動の速さから打ち消しの分（操舵の回転で車輪が転がる分）を引いた車輪の速さ。
     DM3519 の速度帰還は低速で約 25 % 低めに出る実測があるため、s はオドメトリには使わない。
     """
     deltas = [
@@ -498,8 +565,9 @@ def module_state(m, dec, steer_totals, zeros):
         for mot, tot, zero in zip(m.steer, steer_totals, zeros)
     ]
     speeds = [
-        motor_to_wheel(m, mot, row['vel']) if row else 0.0
-        for mot, row in zip(m.drive, dec['drive'])
+        motor_to_wheel(m, mot, row['vel'] - coupling_rate(m, mot, st['vel'] if st else 0.0))
+        if row else 0.0
+        for mot, row, st in zip(m.drive, dec['drive'], dec['steer'])
     ]
     return deltas, speeds
 
@@ -545,6 +613,73 @@ class RunawayWatch:
             elif now - self.since[i] >= m.runaway_hold and hit is None:
                 hit = i
         return hit
+
+
+# ── 駆動の固まりの見張り ─────────────────────────────────────────
+class StallWatch:
+    """
+    駆動が回らないまま大きな力を出し続けるのを監視する純状態機械（2026-12-02、br_swervedrive と同じ決まり）.
+
+    有効（状態 1）な駆動のトルクが stall.torque 以上なのに、速さが stall.vel 未満のまま stall.hold [s]
+    続いたら固まりと判定する。1周期でも外れたら数え直す。ステアは見ない。
+    """
+
+    def __init__(self, m):
+        self.m = m
+        self.reset()
+
+    def reset(self):
+        """数え始めの時刻を消す."""
+        self.since = [None] * self.m.n
+
+    def step(self, now, rows):
+        """駆動の帰還 rows（decode の 'drive'）を1周期分見て、固まったモジュール番号（無ければ None）を返す."""
+        m, hit = self.m, None
+        for i, row in enumerate(rows):
+            stuck = (
+                row is not None and row['status'] == ST_ON
+                and abs(row['torque']) >= m.stall_torque and abs(row['vel']) < m.stall_vel
+            )
+            if not stuck:
+                self.since[i] = None
+            elif self.since[i] is None:
+                self.since[i] = now
+            # 1e-9：周期の足し算の丸めで 0.5 s ちょうどを取りこぼさない
+            elif now - self.since[i] >= m.stall_hold - 1e-9 and hit is None:
+                hit = i
+        return hit
+
+
+# ── 走り始めの待ち ────────────────────────────────────────────
+class StartRamp:
+    """
+    駆動の ESC が全部有効になるまで周速 0 で待ち、揃ってから上限を上げる（2026-12-02）.
+
+    ESC は脱力から有効（状態 1）まで約 0.5 s かかる。スタートスイッチは仲介ノードと層を同時に動かすので、
+    その間に上流の指令は進む。待つだけでは有効になった瞬間に段が入るため、揃った時刻から周速の上限を
+    drive.start_accel で上げる。4輪は同じ比で縮める（1輪だけ切ると進む向きが曲がる）。
+    """
+
+    def __init__(self, m):
+        self.m = m
+        self.ready_t = None
+
+    def reset(self):
+        """脱力したときに呼ぶ。次に動かすときはまた待つ."""
+        self.ready_t = None
+
+    def step(self, now, rows, speeds):
+        """時刻 now [s]・駆動の帰還 rows から、(送ってよい周速 [m/s] の列, 待っているか) を返す."""
+        if any(row is None or row['status'] != ST_ON for row in rows):
+            self.ready_t = None
+            return [0.0] * len(speeds), True
+        if self.ready_t is None:
+            self.ready_t = now
+        cap = self.m.drive_start_accel * (now - self.ready_t)
+        top = max(abs(s) for s in speeds)
+        if top <= cap:
+            return list(speeds), False
+        return [s * cap / top for s in speeds], False
 
 
 # ── どれを送るか ──────────────────────────────────────────────
@@ -601,7 +736,13 @@ def describe(m):
     lines = [
         f'周期 {m.rate_hz:g} Hz・上流の途絶 {m.cmd_timeout:g} s・帰還の途絶 {m.fb_timeout:g} s',
         f'駆動：serial_tx_{m.dev_drive}、車輪の最高周速 {top:.3f} m/s'
-        f'（出力軸 {m.drive_vel_max:g} rad/s）',
+        f'（出力軸 {m.drive_vel_max:g} rad/s、出力軸 ÷ 車輪 {m.drive_gear:.4f}'
+        f' ＝ 上の歯車 {m.drive_top_gear:g} × 傘歯車 {m.drive_bevel_gear:g}）',
+        '打ち消し：' + '・'.join(
+            f'モジュール {x.module} は {x.coupling * m.drive_top_gear:+.2f} × ステア軸の速さ'
+            for x in m.drive),
+        f'固まりの見張り：{m.stall_torque:g} N·m 以上・{m.stall_vel:g} rad/s 未満が '
+        f'{m.stall_hold:g} s。走り始めの上限は {m.drive_start_accel:g} m/s² で上げる',
         f'ステア：serial_tx_{m.dev_steer}、位置の範囲 {lim}、速さの上限 {m.steer_vel_limit:g} rad/s',
     ]
     for role, mots in (('ステア', m.steer), ('駆動', m.drive)):
