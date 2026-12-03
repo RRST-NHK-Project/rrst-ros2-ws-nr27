@@ -35,7 +35,7 @@ colcon test --packages-select <パッケージ>
 colcon test-result --verbose --test-result-base build/<パッケージ>
 ```
 
-- CI（`.github/workflows/main_jazzy_build_and_test.yml`）は、`main`・`develop` への push と `main` への PR でビルドだけを回す（`develop` への PR では回らない）。テストは手元で回す。
+- CI（`.github/workflows/main_jazzy_build_and_test.yml`）は、`main`・`develop` への push と PR でビルドだけを回す。テストは手元で回す。
 - ビルドは Jazzy と rosdep で入る依存だけで通る。実行するときは、`br_swervedrive` なら rrst-ros2-ws の damiao_ctrl、`nr27_sensors` なら各ドライバのワークスペースを先に source する。
 - Windows など colcon を動かせない環境では、確かめられた範囲と「未検証」の項目を報告に書く。
 
@@ -73,7 +73,7 @@ AI が自分で実行しない操作。コマンドを示し、非常停止で�
 - 作業の前に `git status --short --branch` でブランチと未コミットの変更を見る。自分が作っていない変更は消さず、戻さず、報告する。
 - `develop` を統合用のブランチにする。作業ブランチ（`feature/<パッケージ>-<内容>`、`fix/…`、`docs/…`）は `develop` から切り、`develop` への PR にする。【チームで決定、2026-11-27】
 - `main` には動作確認できた版だけを上げる。`develop` から `main` への PR にし、何で確かめたか（テスト／シム／実機）を PR の説明に書く。【チームで決定、2026-11-27】
-- `main` に直接 push しない。
+- `main`・`develop` に直接 push しない。
 - force push、`git reset --hard`、履歴の書き換え、ブランチの削除はしない。
 - コミットメッセージは日本語の短い1行にする。
 - 1つの作業ツリーで2つの AI に同時に書かせない。並行するなら worktree かクローンを分ける。

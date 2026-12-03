@@ -7,7 +7,9 @@
 | ブランチ | 説明 | ビルド状況 |
 |:---|:---|:---|
 | **main** | 安定版ブランチ（動作確認済み） | [![ROS 2 Jazzy Build](https://github.com/RRST-NHK-Project/rrst-ros2-ws-nr27/actions/workflows/main_jazzy_build_and_test.yml/badge.svg?branch=main)](https://github.com/RRST-NHK-Project/rrst-ros2-ws-nr27/actions/workflows/main_jazzy_build_and_test.yml) |
-| **develop** | 開発ブランチ（作業中） | [![ROS 2 Jazzy Build](https://github.com/RRST-NHK-Project/rrst-ros2-ws-nr27/actions/workflows/main_jazzy_build_and_test.yml/badge.svg?branch=develop&event=push)](https://github.com/RRST-NHK-Project/rrst-ros2-ws-nr27/actions/workflows/main_jazzy_build_and_test.yml) |
+| **develop** | 統合ブランチ（普段の開発・PR の送り先） | [![ROS 2 Jazzy Build](https://github.com/RRST-NHK-Project/rrst-ros2-ws-nr27/actions/workflows/main_jazzy_build_and_test.yml/badge.svg?branch=develop)](https://github.com/RRST-NHK-Project/rrst-ros2-ws-nr27/actions/workflows/main_jazzy_build_and_test.yml) |
+
+作業ブランチ（`feature/…`・`fix/…`・`docs/…`）は `develop` から切り、`develop` 宛てに PR を出してください。動作確認が済んだ版のみ `develop` から `main` へ PR を出して反映します。
 
 ---
 
@@ -76,8 +78,10 @@ colcon test-result --verbose --test-result-base build/<パッケージ名>
 |:---|:---|:---|:---|
 | `tr_dokusute` | TR | 独立ステア足回り制御（運動学・PID・DM2325 操舵・マブチ735 駆動） | [README](tr_dokusute/README.md) |
 | `br_swervedrive` | BR | 独ステ1ユニット（DM2325 操舵 + DM3519 駆動）の試験制御ノード | [README](br_swervedrive/README.md) |
+| `br_ros2can_gateway` | BR | PC–ros2can 仲介ノード・4輪独立ステア逆運動学 | [README](br_ros2can_gateway/README.md) |
 | `nr27_sensors` | TR | LiDAR 3機種（UST-30LX / TG30 / LD19）の launch・設定 | [README](nr27_sensors/README.md) |
 | `nr27_localization` | TR | LiDAR + AMCL による自己位置推定とフィールド地図 | [README](nr27_localization/README.md) |
+| `nr27_wall_detection` | TR | UST-30LX の LaserScan による壁検出・ヨー誤差算出ノード | — |
 | `common` | 共通 | 共通ヘッダライブラリ（PID 制御・パケット操作、[rrst-ros2-ws](https://github.com/RRST-NHK-Project/rrst-ros2-ws) からの写し） | — |
 
 ---
