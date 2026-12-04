@@ -574,6 +574,8 @@ def test_inputs():
     m = G.load()
     assert G.switches(m) == ['start', 'estop', 'freeze'], G.switches(m)
     sl = {n: G.switch_slot(m, n) for n in G.switches(m)}
+    # ノード 2〜4 は、CAN の線が切れても最後の値が届き続ける（割り当て表の inputs の説明）
+    assert all(m.inputs[n][0] == 1 for n in sl), f'スイッチがノード 1 に無い {m.inputs}'
     frame = [0] * G.N_SLOTS
     assert G.estop_held(m, frame) is True and G.freeze_wanted(m, frame) is False
     frame[sl['estop']], frame[sl['freeze']] = 1, 1
