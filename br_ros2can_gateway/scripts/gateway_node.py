@@ -13,7 +13,6 @@ BR の制御ソフトと ros2can の間に1つだけ置き、換算・暴走監�
   pub  /serial_tx_<dev>      (std_msgs/Int16MultiArray, 24要素: 単一送信元を強制)
   pub  /drive/module_state   (std_msgs/Float64MultiArray, [δ0..δ3[rad], s0..s3[m/s]])
   pub  /hw/status            (std_msgs/String, JSON 状態)
-  pub  /hw/team              (std_msgs/String, 'red'/'blue'/'' ラッチ配信)
   pub  /mission_fsm/estop    (std_msgs/Empty, 配線の非常停止ボタン押下中 0.5 s 周期再送)
   pub  /mission_fsm/freeze   (std_msgs/Bool, フリーズ受信機変化時に層へ伝達)
   cli  /mission_fsm/start    (std_srvs/Trigger, スタートスイッチ押下時に呼び出し)
@@ -43,7 +42,6 @@ import time
 import rclpy
 from rclpy.clock import Clock, ClockType
 from rclpy.node import Node
-from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.signals import SignalHandlerOptions
 from std_msgs.msg import Bool, Empty, Float64MultiArray, Int16MultiArray, String
 from std_srvs.srv import Trigger
@@ -126,7 +124,6 @@ class Gateway(Node):
         self.estop_pub_t = 0.0
         self.freeze_pub_t = 0.0
         self.freeze_rx = False
-        self.team_sent = None
         self.lost_logged = False
         if G.switches(m):
             self.create_subscription(Int16MultiArray, rx_topic(m.dev_inputs), self.on_inputs, 10)
@@ -136,11 +133,6 @@ class Gateway(Node):
             self.estop_out = self.create_publisher(Empty, args.estop, 10)
         if 'freeze' in self.levels:
             self.freeze_out = self.create_publisher(Bool, args.freeze, 10)
-        if 'team' in self.levels:
-            latched = QoSProfile(
-                depth=1, reliability=ReliabilityPolicy.RELIABLE,
-                durability=DurabilityPolicy.TRANSIENT_LOCAL)
-            self.team_out = self.create_publisher(String, args.team_topic, latched)
 
         self.create_timer(
             1.0 / m.rate_hz, self.tick, clock=Clock(clock_type=ClockType.STEADY_TIME))
@@ -208,13 +200,12 @@ class Gateway(Node):
 
     # ── 機体入力の処理（SW-71） ──────────────────────────────────────
     def read_inputs(self, now):
-        """陣営・非常停止ボタン・フリーズ受信機を読み取り層へ配信する."""
+        """非常停止ボタン・フリーズ受信機を読み取り層へ配信する."""
         m = self.m
         frame = self.in_rx if self.inputs_fresh(now) else None
         reads = {
             'estop': G.estop_held(m, frame),
             'freeze': G.freeze_wanted(m, frame),
-            'team': G.team_of(m, frame),
         }
         for name, lv in self.levels.items():
             before = self.reading.get(name)
@@ -250,13 +241,6 @@ class Gateway(Node):
             self.freeze_pub_t = now
             self.freeze = True
             self.freeze_out.publish(Bool(data=True))
-        if 'team' in self.levels:
-            team = self.reading.get('team') if frame is not None else None
-            if team != self.team_sent:
-                self.team_sent = team
-                self.team_out.publish(String(data=team or ''))
-                self.get_logger().info(
-                    f"陣営スイッチ：{team or '読めない'}（{self.args.team_topic}）")
 
     def input_lost(self, now):
         """入力スイッチ口が1つ以上定義されており、帰還が途切れているか返す."""
@@ -536,9 +520,6 @@ def main():
     ap.add_argument('--status', default='/hw/status')
     ap.add_argument('--estop', default='/mission_fsm/estop')
     ap.add_argument('--freeze', default='/mission_fsm/freeze')
-    ap.add_argument(
-        '--team-topic', default='/hw/team',
-        help='陣営スイッチの読みを出すトピック（std_msgs/String）')
     args = ap.parse_args(rclpy.utilities.remove_ros_args(sys.argv)[1:])
 
     try:
