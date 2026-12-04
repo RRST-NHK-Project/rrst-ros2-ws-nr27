@@ -52,14 +52,13 @@ TOP = (
 RUNAWAY_ZERO = 1.0
 # 打ち消しがこれ未満なら足さない [rad/s、出力軸]（止まっているときに帰還の揺れで車輪を揺らさない。br_swervedrive と同じ値）
 COUPLING_MIN = 0.05
-INPUT_KEYS = ('start', 'team', 'estop', 'freeze', 'photo', 'enc')
-SWITCH_KEYS = ('start', 'team', 'estop', 'freeze')  # スイッチ入力の口（[ノード, SW番号]）
+INPUT_KEYS = ('start', 'estop', 'freeze', 'photo', 'enc')
+SWITCH_KEYS = ('start', 'estop', 'freeze')  # スイッチ入力の口（[ノード, SW番号]）
 # 入力用 ESP32（MODE_CAN_HOST）の帰還配列。device_profiles.make_can_host_profile の既定:
 # CAN ノード（1〜4、CAN_ID 101〜104）ごとに5スロットで頭から SW1・SW2・SW3・ENC1・ENC2。
 # SW は押すと 1（INPUT_PULLUP で !digitalRead）。ノード数・スロット数を変えたらここも直す
 CAN_HOST_NODES, CAN_HOST_PER_NODE, CAN_HOST_SW = 4, 5, 3
 START_DEBOUNCE = 0.05   # スイッチの読みがこの時間続いたら押下・解放と確定 [s]（仮）
-TEAMS = ('red', 'blue')
 INPUT_LOST = ('ignore', 'hold', 'relax')  # 入力帰還の途絶時：無視・速度 0 保持・脱力
 
 
@@ -103,7 +102,6 @@ class Map:
     drive: tuple
     inputs: dict
     # 入力の読み方（SW-71、2026-11-25。input_rules）
-    team_on: str = 'blue'       # 陣営スイッチが 1 のときの陣営（0 なら反対）
     estop_on: int = 0           # 非常停止ボタン押下時の読み（0 は NC：押下・断線で 0）
     freeze_on: int = 1          # フリーズ受信機が「止めろ」を出すときの読み
     input_debounce: float = START_DEBOUNCE
@@ -174,10 +172,8 @@ def load(path=None, **override):
     _keys(path, 'motors', d['motors'], ('steer', 'drive'))
     _keys(path, 'inputs', d['inputs'], INPUT_KEYS)
     _keys(path, 'input_rules', d['input_rules'],
-          ('team_on', 'estop_on', 'freeze_on', 'debounce', 'lost'))
+          ('estop_on', 'freeze_on', 'debounce', 'lost'))
     rules = d['input_rules']
-    if rules['team_on'] not in TEAMS:
-        raise ValueError(f"{path}: input_rules.team_on は red か blue（{rules['team_on']}）")
     for name in ('estop_on', 'freeze_on'):
         if type(rules[name]) is not int or rules[name] not in (0, 1):   # True == 1 のため型で見る
             raise ValueError(f'{path}: input_rules.{name} は 0 か 1（{rules[name]}）')
@@ -205,7 +201,7 @@ def load(path=None, **override):
         dev_inputs=int(d['devices']['inputs']),
         steer=_motors(path, 'steer', d['motors']['steer'], 'home'),
         drive=_motors(path, 'drive', d['motors']['drive'], 'coupling'),
-        inputs=dict(d['inputs']), team_on=rules['team_on'], estop_on=int(rules['estop_on']),
+        inputs=dict(d['inputs']), estop_on=int(rules['estop_on']),
         freeze_on=int(rules['freeze_on']), input_debounce=float(rules['debounce']),
         input_lost=rules['lost'], provisional=tuple(d.get('provisional') or ()),
     )
@@ -292,14 +288,6 @@ def freeze_wanted(m, frame):
     """フリーズ受信機が「止めろ」を出しているか返す（SW-71、【11.4】）."""
     v = switch_pressed(m, frame, 'freeze')
     return None if v is None else int(v) == m.freeze_on
-
-
-def team_of(m, frame):
-    """陣営スイッチの読み（'red' または 'blue'）を返す（読めないときは None、dev_ws の決定事項52）."""
-    v = switch_pressed(m, frame, 'team')
-    if v is None:
-        return None
-    return m.team_on if v else next(t for t in TEAMS if t != m.team_on)
 
 
 class Level:
@@ -756,7 +744,7 @@ def describe(m):
                            f' → スロット {switch_slot(m, name)}')
         for name in SWITCH_KEYS))
     lines.append(
-        f'入力の読み方：陣営スイッチが 1 で {m.team_on}・非常停止のボタンは {m.estop_on} '
+        f'入力の読み方：非常停止のボタンは {m.estop_on} '
         f'で押している・フリーズの受信機は {m.freeze_on} で止めろ・ばたつき '
         f'{m.input_debounce:g} s・途切れたら {m.input_lost}')
     lines.append('仮の値：' + ('、'.join(m.provisional) if m.provisional else '無し'))

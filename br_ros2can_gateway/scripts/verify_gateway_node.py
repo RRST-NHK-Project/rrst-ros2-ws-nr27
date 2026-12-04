@@ -35,23 +35,6 @@ TESTS = []
 _NOTE = []
 
 
-def layer_scripts():
-    """
-    作戦の層（robocon2027_sim の mission_fsm.py）の置き場所を返す（無ければ None）.
-
-    層は dev_ws（非公開）にあり、このパッケージだけを入れたワークスペースには無い。
-    """
-    cands = [os.path.join(HERE, '..', '..', 'robocon2027_sim', 'scripts')]
-    try:
-        from ament_index_python.packages import get_package_prefix
-        cands.insert(0, os.path.join(
-            get_package_prefix('robocon2027_sim'), 'lib', 'robocon2027_sim'))
-    except Exception:                       # noqa: BLE001  ament に見つからない
-        pass
-    return next((os.path.realpath(c) for c in cands
-                 if os.path.isfile(os.path.join(c, 'mission_fsm.py'))), None)
-
-
 def case(name):
     """試験ケースを登録するデコレータ."""
     def deco(fn):
@@ -122,7 +105,7 @@ def main():
     from nav_msgs.msg import Odometry
     from rclpy.clock import Clock, ClockType
     from rclpy.node import Node
-    from rclpy.qos import DurabilityPolicy, QoSPresetProfiles, QoSProfile, ReliabilityPolicy
+    from rclpy.qos import QoSPresetProfiles
     from std_msgs.msg import Bool, Empty, Float64MultiArray, Int16MultiArray, String
     from std_srvs.srv import Trigger
     import yaml
@@ -180,23 +163,16 @@ def main():
             self.create_service(Trigger, '/mission_fsm/start', self.on_layer_start)
             self.press = self.create_client(Trigger, '/ros2can_fake/press_start')
             self.hold_pub = self.create_publisher(Bool, '/ros2can_fake/start_switch', 10)
-            self.team_sw = self.create_publisher(String, '/ros2can_fake/team_switch', 10)
             self.estop_btn = self.create_publisher(Bool, '/ros2can_fake/estop_button', 10)
             self.freeze_rx = self.create_publisher(Bool, '/ros2can_fake/freeze_receiver', 10)
             self.inputs_off = self.create_publisher(Bool, '/ros2can_fake/inputs_off', 10)
             self.layer_estop = 0
             self.layer_freeze = []
-            self.team = None
             self.create_subscription(
                 Empty, '/mission_fsm/estop',
                 lambda _m: setattr(self, 'layer_estop', self.layer_estop + 1), 10)
             self.create_subscription(
                 Bool, '/mission_fsm/freeze', lambda msg: self.layer_freeze.append(msg.data), 10)
-            latched = QoSProfile(
-                depth=1, reliability=ReliabilityPolicy.RELIABLE,
-                durability=DurabilityPolicy.TRANSIENT_LOCAL)
-            self.create_subscription(
-                String, '/hw/team', lambda msg: setattr(self, 'team', msg.data), latched)
             steady = Clock(clock_type=ClockType.STEADY_TIME)
             self.create_timer(0.02, self.send_odom, clock=steady)
             self.create_timer(0.05, self.send_cmd, clock=steady)
@@ -307,7 +283,7 @@ def main():
             self.freeze.publish(msg)
 
         def put(self, pub, value):
-            msg = String() if isinstance(value, str) else Bool()
+            msg = Bool()
             msg.data = value
             pub.publish(msg)
 
@@ -842,7 +818,7 @@ def main():
         b.plant = b.status = None
         for pub in (b.estop_btn, b.freeze_rx, b.inputs_off):
             b.put(pub, False)
-        start('fake', 'ros2can_fake.py', '--team', 'red')
+        start('fake', 'ros2can_fake.py')
         start('ik', 'swerve_drive.py')
         start('gw', 'gateway_node.py', *gw_args, *(['--map', yaml_path] if yaml_path else []))
         b.cmd = (0.3, 0.0, 0.0)
@@ -927,49 +903,14 @@ def main():
             'モータは有効のまま。消えたら false を1回、合図なしで走る')
         stop_all()
 
-    @case('陣営スイッチ（SW-71）：/hw/team に red・blue を出し、入力の帰還が途切れたら空にする。層の read_team_switch が読む')
+    @case('入力の帰還の途絶（input_rules.lost）：ignore は走り続け、hold は速度 0 で保って戻れば走る、relax は脱力して合図まで戻らない')
     def _():
-        b.team = None
         inputs_stack('--auto-arm', yaml_path=rules_yaml('lost_ignore.yaml', lost='ignore'))
-        b.until(lambda: b.team == 'red', 2.0, '/hw/team が red にならない')
-        b.put(b.team_sw, 'blue')
-        b.until(lambda: b.team == 'blue', 1.0, '/hw/team が blue にならない')
-        got = [b.team]
         b.put(b.inputs_off, True)
-        b.until(lambda: b.team == '', 1.0, '入力が途切れても /hw/team が空にならない')
-        check(b.mode('run'), f'入力の途絶（lost: ignore）で走りを止めた {b.status}')
+        b.spin(1.0)
+        check(b.mode('run') and b.moving(0.3, 0.0, 0.0), f'ignore で走りを止めた {b.status}')
         b.put(b.inputs_off, False)
-        b.until(lambda: b.team == 'blue', 1.0, '入力が戻っても /hw/team が戻らない')
-        b.cmd = (0.0, 0.0, 0.0)
-        b.until(b.stopped, 2.0, '止まらない')
-        layer = layer_scripts()
-        if layer is None:
-            note(f'red → {got[0]} → 途切れて空 → 戻る。lost: ignore では走りを止めない。'
-                 '層（robocon2027_sim）が無いので read_team_switch は確かめていない')
-            stop_all()
-            return
-        code = (
-            f'import sys; sys.path.insert(0, {layer!r}); '
-            'import mission_fsm as mf; print(mf.read_team_switch() or "unknown")'
-        )
-        out = subprocess.run(
-            [sys.executable, '-c', code], capture_output=True, text=True, timeout=30
-        ).stdout.strip()
-        check(out.endswith('blue'), f'層の read_team_switch が {out!r}（blue のはず）')
-        b.put(b.inputs_off, True)
-        b.until(lambda: b.team == '', 1.0, '/hw/team が空にならない')
-        out2 = subprocess.run(
-            [sys.executable, '-c', code], capture_output=True, text=True, timeout=30
-        ).stdout.strip()
-        check(out2.endswith('unknown'), f'入力が途切れているのに read_team_switch が {out2!r}（unknown のはず）')
-        b.put(b.inputs_off, False)
-        note(
-            f'red → {got[0]} → 途切れて空 → 戻る。層の read_team_switch は '
-            f'{out.split()[-1]}・途切れている間は {out2.split()[-1]}。lost: ignore では走りを止めない')
         stop_all()
-
-    @case('入力の帰還の途絶（input_rules.lost）：hold は速度 0 で保って戻れば走る、relax は脱力して合図まで戻らない')
-    def _():
         inputs_stack('--auto-arm', yaml_path=rules_yaml('lost_hold.yaml', lost='hold'))
         b.put(b.inputs_off, True)
         b.until(lambda: b.mode('hold', 'input_lost') and b.stopped(), 1.0, 'hold で保たない')
@@ -983,7 +924,7 @@ def main():
         b.spin(1.0)
         check(b.mode('relax') and b.stopped(), f'relax で戻っただけで走った {b.status}')
         b.run_again()
-        note('hold：途切れて保つ → 戻って走る。relax：途切れて脱力 → 戻っても脱力 → 合図で走る')
+        note('ignore：途切れても走る。hold：途切れて保つ → 戻って走る。relax：途切れて脱力 → 戻っても脱力 → 合図で走る')
         stop_all()
 
     @case('割り当て表が機体と食い違うと、動きに出る（模擬の側だけ駆動1台の向きを逆にする）')

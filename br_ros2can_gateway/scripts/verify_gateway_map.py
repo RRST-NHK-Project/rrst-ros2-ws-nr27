@@ -536,18 +536,18 @@ def test_gate():
 @case('スタートスイッチ：口の読み方と、押したを1回ずつ取り出す（離した後だけ・押しっぱなしで起動したら数えない・途絶は数えない）')
 def test_start_switch():
     """スタートスイッチ StartSwitch のエッジ抽出・チャタリング除去の検証."""
-    m = G.load(**yaml_with(**{'inputs.start': [2, 3], 'inputs.team': None}))
-    assert G.switch_slot(m, 'start') == 7 and G.switch_slot(m, 'team') is None
+    m = G.load(**yaml_with(**{'inputs.start': [2, 3], 'inputs.estop': None}))
+    assert G.switch_slot(m, 'start') == 7 and G.switch_slot(m, 'estop') is None
     frame = [0] * G.N_SLOTS
     assert G.switch_pressed(m, frame, 'start') is False
     frame[7] = 1
     assert G.switch_pressed(m, frame, 'start') is True
-    assert G.switch_pressed(m, frame, 'team') is None
+    assert G.switch_pressed(m, frame, 'estop') is None
     assert G.switch_pressed(m, [1] * 5, 'start') is None
     assert 'inputs.start' in refuses(**yaml_with(**{'inputs.start': [5, 1]}))
     assert 'inputs.start' in refuses(**yaml_with(**{'inputs.start': [1, 4]}))
     assert 'inputs.start' in refuses(**yaml_with(**{'inputs.start': 3}))
-    assert '同じ口' in refuses(**yaml_with(**{'inputs.start': [1, 1], 'inputs.team': [1, 1]}))
+    assert '同じ口' in refuses(**yaml_with(**{'inputs.start': [1, 1], 'inputs.estop': [1, 1]}))
 
     def run(reads, dt=0.01):
         sw, fired = G.StartSwitch(), []
@@ -568,31 +568,26 @@ def test_start_switch():
     note('ノード 2 の SW3 → スロット 7。押す・離すはそれぞれ 0.05 s 続いてから決める')
 
 
-@case('陣営スイッチ・非常停止のボタン・フリーズの受信機：読みの向き・ばたつきを除く・途絶で状態を変えない・ありえない読み方は断る')
+@case('非常停止のボタン・フリーズの受信機：読みの向き・ばたつきを除く・途絶で状態を変えない・ありえない読み方は断る')
 def test_inputs():
     """機体入力読み取りと Level デバウンサの検証."""
     m = G.load()
-    assert G.switches(m) == ['start', 'team', 'estop', 'freeze'], G.switches(m)
+    assert G.switches(m) == ['start', 'estop', 'freeze'], G.switches(m)
     sl = {n: G.switch_slot(m, n) for n in G.switches(m)}
     frame = [0] * G.N_SLOTS
-    assert G.team_of(m, frame) == 'red'
     assert G.estop_held(m, frame) is True and G.freeze_wanted(m, frame) is False
-    frame[sl['team']], frame[sl['estop']], frame[sl['freeze']] = 1, 1, 1
-    assert G.team_of(m, frame) == 'blue'
+    frame[sl['estop']], frame[sl['freeze']] = 1, 1
     assert G.estop_held(m, frame) is False and G.freeze_wanted(m, frame) is True
-    assert G.team_of(m, None) is None and G.estop_held(m, [0] * 5) is None
+    assert G.estop_held(m, None) is None and G.estop_held(m, [0] * 5) is None
     assert G.freeze_wanted(m, None) is None
 
-    q = G.load(**yaml_with(**{
-        'input_rules.team_on': 'red', 'input_rules.estop_on': 1, 'input_rules.freeze_on': 0,
-    }))
-    assert G.team_of(q, frame) == 'red'
+    q = G.load(**yaml_with(**{'input_rules.estop_on': 1, 'input_rules.freeze_on': 0}))
     assert G.estop_held(q, frame) is True and G.freeze_wanted(q, frame) is False
 
     u = G.load(**yaml_with(**{'inputs.estop': None}))
     assert 'estop' not in G.switches(u) and G.estop_held(u, frame) is None
     bad_rules = (
-        {'input_rules.team_on': 'green'}, {'input_rules.estop_on': 2},
+        {'input_rules.estop_on': 2},
         {'input_rules.freeze_on': True}, {'input_rules.lost': 'stop'},
         {'input_rules.debounce': 0.0},
     )
@@ -617,7 +612,7 @@ def test_inputs():
     ch, st = run([None] * 10 + [True] * 3)
     assert st is None and ch == [], '0.05 s 続く前に決めた'
     note(
-        f'口は {sl}。陣営 0 → red・1 → blue、非常停止は 0（押す・断線）で押している、'
+        f'口は {sl}。非常停止は 0（押す・断線）で押している、'
         'フリーズは 1 で止めろ（どれも仮）。読みは 0.05 s 続いてから決め、途絶の間は状態を残す')
 
 

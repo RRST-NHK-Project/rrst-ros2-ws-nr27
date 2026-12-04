@@ -19,7 +19,7 @@ BR の足回りのモータは、このパッケージがスロットを直に�
                        gateway_node.py（仲介ノード）
                         ├─ /serial_tx_201・204 ──▶ ros2can / ros2can_fake.py ──▶ Damiao ESC
                         ├─ /serial_rx_201・204 ◀── 帰還（200 Hz）＋ 多回転展開・暴走と固まりの監視
-                        └─ /serial_rx_101      ◀── 入力用 ESP32（スタート / 陣営 / 非常停止 / フリーズ）
+                        └─ /serial_rx_101      ◀── 入力用 ESP32（スタート / 非常停止 / フリーズ）
 ```
 
 | ファイル | 役割 |
@@ -33,7 +33,7 @@ BR の足回りのモータは、このパッケージがスロットを直に�
 | [`scripts/ros2can_fake.py`](scripts/ros2can_fake.py) | `MODE_DAMIAO`・入力用 ESP32 の模擬ノード（シム・単体結合試験専用） |
 | [`scripts/verify_gateway_map.py`](scripts/verify_gateway_map.py) | `gateway_map.py` 単体試験（21 項目・ROS 不要） |
 | [`scripts/verify_swerve.py`](scripts/verify_swerve.py) | `swerve.py` 単体試験（ROS 不要。CasADi があれば記号の式も確かめる） |
-| [`scripts/verify_gateway_node.py`](scripts/verify_gateway_node.py) | 3 ノード結合＋異常注入試験（29 項目・Gazebo 不要） |
+| [`scripts/verify_gateway_node.py`](scripts/verify_gateway_node.py) | 3 ノード結合＋異常注入試験（28 項目・Gazebo 不要） |
 
 Gazebo を通す試験（H1 フリーズ・H2 途絶/非常停止・H3 スタートスイッチ、25 項目）は、作戦の層とシムが要るので dev_ws の `robocon2027_sim/scripts/verify_gateway_sim.py` にある。
 
@@ -88,7 +88,7 @@ python3 br_ros2can_gateway/scripts/gateway_map.py
 # 単体・結合試験（Gazebo 不要）
 python3 br_ros2can_gateway/scripts/verify_gateway_map.py       # 21 項目・1 秒
 python3 br_ros2can_gateway/scripts/verify_swerve.py            # 足回りの式
-ros2 run br_ros2can_gateway verify_gateway_node.py                 # 29 項目・約 2 分
+ros2 run br_ros2can_gateway verify_gateway_node.py                 # 28 項目・約 2 分
 
 # Gazebo 統合・実機構成（模擬）試験（dev_ws を同じワークスペースに置いたとき）
 ros2 run robocon2027_sim verify_gateway_sim.py                     # H1〜H3（25 項目・約 7〜10 分）

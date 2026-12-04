@@ -12,7 +12,6 @@ ros2can ファーム（damiao.cpp / can_host プロファイル）の仕様か�
   sub  ~/runaway          (std_msgs/Float64MultiArray, [dev, idx, vel, stays])
   sub  ~/stall            (std_msgs/Float64MultiArray, [dev, idx, torque])
   sub  ~/start_switch     (std_msgs/Bool) / ~/estop_button / ~/freeze_receiver / ~/inputs_off
-  sub  ~/team_switch      (std_msgs/String, 'red'/'blue')
   pub  /serial_rx_<dev>   (std_msgs/Int16MultiArray, 24要素: 帰還 200 Hz 実時間)
   pub  /cmd_vel_plant     (geometry_msgs/Twist, 順運動学で戻した機体速度 [m/s], [rad/s])
   pub  ~/state            (std_msgs/Float64MultiArray, 真値 [δ0..δ3[rad], s0..s3[m/s]])
@@ -38,7 +37,7 @@ from rclpy.clock import Clock, ClockType
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import QoSPresetProfiles
-from std_msgs.msg import Bool, Float64MultiArray, Int16MultiArray, String
+from std_msgs.msg import Bool, Float64MultiArray, Int16MultiArray
 from std_srvs.srv import Trigger
 import yaml
 
@@ -220,17 +219,14 @@ class Hw:
     coupling: tuple     # 駆動の干渉の向き（打ち消しに要る向き）。module 順
     dev_inputs: int = 0
     start_sw: tuple = None
-    team_sw: tuple = None
     estop_sw: tuple = None
     freeze_sw: tuple = None
-    team_on: str = 'blue'
     estop_on: int = 0
     freeze_on: int = 1
 
     def has_inputs(self):
         """いずれかの機体スイッチ入力が定義されているか返す."""
-        return any(
-            x is not None for x in (self.start_sw, self.team_sw, self.estop_sw, self.freeze_sw))
+        return any(x is not None for x in (self.start_sw, self.estop_sw, self.freeze_sw))
 
 
 def load_hw(path=None, coupling_scale=1.0):
@@ -259,13 +255,13 @@ def load_hw(path=None, coupling_scale=1.0):
         coupling=tuple(
             coupling_scale * float(r['coupling'])
             for r in sorted(d['motors']['drive'], key=lambda r: int(r['module']))),
-        dev_inputs=int(d['devices']['inputs']), start_sw=sw('start'), team_sw=sw('team'),
-        estop_sw=sw('estop'), freeze_sw=sw('freeze'), team_on=rules.get('team_on', 'blue'),
+        dev_inputs=int(d['devices']['inputs']), start_sw=sw('start'),
+        estop_sw=sw('estop'), freeze_sw=sw('freeze'),
         estop_on=int(rules.get('estop_on', 0)), freeze_on=int(rules.get('freeze_on', 1)),
     )
 
 
-def input_frame(hw, start_pressed, team='red', estop=False, freeze=False):
+def input_frame(hw, start_pressed, estop=False, freeze=False):
     """入力用 ESP32 の 24 スロット配列を生成する（CAN ホストプロファイル固定並び）."""
     out = [0] * N_SLOTS
 
@@ -275,7 +271,6 @@ def input_frame(hw, start_pressed, team='red', estop=False, freeze=False):
             out[(node - 1) * 5 + (k - 1)] = int(value)
 
     put(hw.start_sw, bool(start_pressed))
-    put(hw.team_sw, team == hw.team_on)
     put(hw.estop_sw, hw.estop_on if estop else 1 - hw.estop_on)
     put(hw.freeze_sw, hw.freeze_on if freeze else 1 - hw.freeze_on)
     return out
@@ -333,7 +328,6 @@ class Ros2CanFake(Node):
         # 入力用 ESP32 の模擬（SW-71）
         self.start_hold = False
         self.start_until = 0.0
-        self.team = args.team
         self.estop_btn = False
         self.freeze_rx = False
         self.inputs_off = False
@@ -344,7 +338,6 @@ class Ros2CanFake(Node):
             self.create_subscription(
                 Bool, '~/start_switch', lambda m: setattr(self, 'start_hold', bool(m.data)), 10)
             self.create_service(Trigger, '~/press_start', self.on_press_start)
-            self.create_subscription(String, '~/team_switch', self.on_team, 10)
             self.create_subscription(
                 Bool, '~/estop_button', lambda m: setattr(self, 'estop_btn', bool(m.data)), 10)
             self.create_subscription(
@@ -356,20 +349,12 @@ class Ros2CanFake(Node):
             1.0 / args.rx_rate, self.send_rx, clock=Clock(clock_type=ClockType.STEADY_TIME))
 
         delay_msg = f'・指令の遅れ {args.tx_delay} s' if args.tx_delay > 0 else ''
-        in_msg = (
-            f'。機体の入力 serial_rx_{hw.dev_inputs}（陣営スイッチは {args.team}）'
-            if hw.has_inputs() else ''
-        )
+        in_msg = f'。機体の入力 serial_rx_{hw.dev_inputs}' if hw.has_inputs() else ''
         self.get_logger().info(
             f'ros2can の模擬：serial_tx_{hw.dev_steer}（ステア）・'
             f'serial_tx_{hw.dev_drive}（駆動）-> {args.out}。'
             f'指令が {cfg.link_timeout} s 来なければ脱力・ラッチ。'
             f'帰還 {args.rx_rate:g} Hz{delay_msg}{in_msg}')
-
-    def on_team(self, msg):
-        """模擬陣営スイッチの値を切り替える."""
-        if msg.data in ('red', 'blue'):
-            self.team = msg.data
 
     def on_press_start(self, _req, res):
         """模擬スタートスイッチを press_time 秒だけ押下状態にする."""
@@ -443,7 +428,7 @@ class Ros2CanFake(Node):
             out = Int16MultiArray()
             out.data = input_frame(
                 self.hw, self.start_hold or time.monotonic() < self.start_until,
-                self.team, self.estop_btn, self.freeze_rx)
+                self.estop_btn, self.freeze_rx)
             self.in_pub.publish(out)
 
 
@@ -501,9 +486,6 @@ def main():
     ap.add_argument(
         '--press-time', type=float, default=0.3,
         help='~/press_start でスタートスイッチを押す時間 [s]（実時間）')
-    ap.add_argument(
-        '--team', choices=('red', 'blue'), default='red',
-        help='陣営スイッチの起動の位置')
     ap.add_argument(
         '--clock-from', default='/odom',
         help='時刻（シム時間）と拍子を取るトピック（Odometry）')
