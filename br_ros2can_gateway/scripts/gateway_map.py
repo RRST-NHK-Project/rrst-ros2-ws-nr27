@@ -467,7 +467,7 @@ def encode_hold(m, steer_pos, steer_vel=None):
     """
     フリーズ指令を作る：駆動は速度 0、ステアは steer_pos を保持する（dev_ws の決定事項60）.
 
-    steer_pos は保ち始めたときの位置を渡し続ける（毎周期いまの読みに替えると、読みの遅れの分だけ往復し続ける）。
+    steer_pos は保つ間ずっと同じ値を渡す（毎周期いまの読みに替えると、読みの遅れの分だけ往復し続ける）。
     止まりかけのステアの分で車輪が転がらないよう、駆動には打ち消しだけを送る（steer_vel は encode_run と同じ）。
     """
     out = _blank(m)
@@ -496,6 +496,12 @@ def drive_targets(m, frames):
     """送信フレームから駆動の速度目標（打ち消し込み） [rad/s, 出力軸] をモジュール番号順で取り出す."""
     fr = frames[m.dev_drive]
     return [fr[mot.index * PER_MOTOR + 1] * VEL_LSB for mot in m.drive]
+
+
+def steer_targets(m, frames):
+    """送信フレームからステアの位置目標 [rad、モータ側] をモジュール番号順で取り出す."""
+    fr = frames[m.dev_steer]
+    return [fr[mot.index * PER_MOTOR + 1] * POS_LSB for mot in m.steer]
 
 
 # ── 帰還：スロット → 物理量 ────────────────────────────────────────

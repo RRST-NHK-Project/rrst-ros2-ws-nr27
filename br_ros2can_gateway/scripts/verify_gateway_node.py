@@ -380,34 +380,75 @@ def main():
         b.until(lambda: b.mode('run') and b.moving(0.3, 0.0, 0.0), 2.0, '解けても走らない')
         note(f'止まるまで {dt * 1000:.0f} ms。モータは有効のまま（状態 1）')
 
-    @case('ステアが回っている途中のフリーズ：ステアも車輪も止まり、往復しない・暴走と取り違えない')
-    def _():
-        worst, caught = 0.0, 0
-        for k in range(12):
-            b.delta_log = []
-            b.cmd = (0.0, 0.3, 0.0) if k % 2 == 0 else (0.3, 0.0, 0.0)
-            b.spin(0.06 + 0.015 * k)                    # 90° を 0.2 s で回す途中の、いろいろな所で止める
-            b.set_freeze(True)
-            try:
-                b.until(lambda: b.mode('hold', 'freeze'), 1.0, '保たない')
-                log = b.delta_log[-4:]
-                caught += len(log) == 4 and abs(G.wrap(log[-1][0] - log[0][0])) > math.radians(5.0)
-                b.spin(0.3)
+    def stop_midturn(halt, held, resume):
+        """
+        ステアを 90° 回す途中のいろいろな所で止め、止まり方を測って一言で返す.
+
+        halt(go) で止め、止まっている間は held() が真のまま、resume(go) で走りへ戻す。ステアの模擬は、
+        一定の速さ（90° を 0.2 s）と、実測に近い台形（90° を 0.54 s）の両方を使う。
+        """
+        got = []
+        for extra, gap in (([], 0.015), (['--pos-accel', '84'], 0.04)):
+            if extra:
+                swap_fake(*extra)
+            back, worst, drive, caught = 0.0, 0.0, 0.0, 0
+            for k in range(12):
                 b.delta_log = []
-                b.spin(0.5)
-                log, b.delta_log = b.delta_log, None
-                worst = max(worst, max(
-                    abs(G.wrap(row[i] - log[0][i])) for row in log for i in range(m.n)))
-                check(b.mode('hold', 'freeze'), f'保つ間に変わった {b.status}')
-                check(b.stopped(), f'保つ間に動いた {b.fmt()}')
-            finally:
-                b.set_freeze(False)
-            b.until(lambda: b.mode('run') and b.moving(*b.cmd), 3.0, '解けても走らない')
-        check(caught >= 3, f'回っている途中で止められたのが {caught} 回しかない（試験の時刻が合っていない）')
-        check(math.degrees(worst) < 0.5, f'保つ間にステアが {math.degrees(worst):.1f}° 往復した')
-        note(f'12 回止めた（うち回っている途中 {caught} 回）。保つ間のステアの動きは最大 {math.degrees(worst):.2f}°')
-        b.cmd = (0.3, 0.0, 0.0)
-        b.until(lambda: b.moving(0.3, 0.0, 0.0), 3.0, '前へ戻らない')
+                b.cmd = (0.0, 0.3, 0.0) if k % 2 == 0 else (0.3, 0.0, 0.0)
+                b.spin(0.06 + gap * k)
+                go, n0 = b.cmd, len(b.delta_log)
+                try:
+                    halt(go)
+                    b.spin(0.9)
+                    turn = [G.wrap(row[0] - b.delta_log[0][0]) for row in b.delta_log]
+                    far = max(turn[n0:], key=abs)
+                    near = turn[max(n0 - 3, 0):n0 + 3]                  # 止めた前後の約 0.1 s に動いていたか
+                    caught += max(near) - min(near) > math.radians(5.0)
+                    back = max(back, abs(far) - abs(turn[-1]))          # 行き過ぎて戻った分
+                    b.delta_log, b.drive_log = [], []
+                    b.spin(0.6)
+                    log, b.delta_log = b.delta_log, None
+                    sent, b.drive_log = b.drive_log, None
+                    worst = max(worst, max(
+                        abs(G.wrap(row[i] - log[0][i])) for row in log for i in range(m.n)))
+                    drive = max(drive, max(abs(w) for _, w in sent))
+                    check(held() and b.stopped(), f'止めている間に変わった {b.status}・{b.fmt()}')
+                finally:
+                    resume(go)
+                b.until(lambda: b.mode('run') and b.moving(*b.cmd), 3.0, 'もう一度走らない')
+            check(
+                math.degrees(worst) < 0.5 and drive == 0.0 and math.degrees(back) < 2.0,
+                f'止まった後に {math.degrees(back):.1f}° 戻り、ステアが {math.degrees(worst):.1f}° 往復し、'
+                f'駆動へ最大 {drive:.1f} rad/s を送った')
+            check(caught >= 6, f'回っている途中で止められたのが {caught} 回しかない（試験の時刻が合っていない）')
+            got.append(
+                f'{caught} 回・戻り {math.degrees(back):.1f}°・'
+                f'止まっている間の動き {math.degrees(worst):.2f}°')
+        swap_fake()
+        return f'12 回ずつ止めた（うち回っている途中）。一定の速さ {got[0]}、台形 {got[1]}'
+
+    def swap_fake(*extra):
+        """ステアの動き方の違う模擬へ上げ替え、走らせ直す."""
+        start('fake', 'ros2can_fake.py', *extra)
+        b.until(lambda: b.mode('relax'), 3.0, '模擬を上げ直して脱力しない')
+        b.spin(1.0)
+        b.run_again()
+
+    @case('ステアが回っている途中のフリーズ：ステアは回り切って止まり、戻らない・往復しない・暴走と取り違えない')
+    def _():
+        def halt(_go):
+            b.set_freeze(True)
+            b.until(lambda: b.mode('hold', 'freeze'), 1.0, '保たない')
+
+        note(stop_midturn(
+            halt, lambda: b.mode('hold', 'freeze'), lambda _go: b.set_freeze(False)))
+
+    @case('ステアが回っている途中で速さ 0 の指令（着いて止まる形）：ステアは回り切って止まり、戻らない・往復しない・暴走と取り違えない')
+    def _():
+        def put(cmd):
+            b.cmd = cmd
+
+        note(stop_midturn(lambda _go: put((0.0, 0.0, 0.0)), lambda: b.mode('run'), put))
 
     @case('非常停止：脱力し、離しても次の合図まで脱力。押している間は合図を断る')
     def _():
