@@ -15,6 +15,10 @@ install(PROGRAMS
   scripts/gateway_node.py
   scripts/ros2can_fake.py
   scripts/verify_gateway_node.py
+  scripts/tracking.py
+  scripts/tracking_odom.py
+  scripts/verify_tracking.py
+  scripts/verify_tracking_odom.py
   DESTINATION lib/${PROJECT_NAME})
 
 if(BUILD_TESTING)
@@ -23,10 +27,12 @@ if(BUILD_TESTING)
   list(APPEND AMENT_LINT_AUTO_EXCLUDE ament_cmake_copyright)
   ament_lint_auto_find_test_dependencies()
 
-  # ROS に依存しない単体試験だけを載せる。ノードを上げる verify_gateway_node.py（約2分）は手で流す
+  # ROS に依存しない単体試験だけを載せる。ノードを上げる verify_gateway_node.py（約2分）と
+  # verify_tracking_odom.py（約30秒）は手で流す
   find_package(ament_cmake_pytest REQUIRED)
   ament_add_pytest_test(verify_gateway_map scripts/verify_gateway_map.py)
   ament_add_pytest_test(verify_swerve scripts/verify_swerve.py)
+  ament_add_pytest_test(verify_tracking scripts/verify_tracking.py)
 endif()
 
 ament_package()

@@ -13,6 +13,7 @@ BR の制御ソフトと ros2can の間に1つだけ置き、換算・暴走監�
   pub  /serial_tx_<dev>      (std_msgs/Int16MultiArray, 24要素: 単一送信元を強制)
   pub  /drive/module_state   (std_msgs/Float64MultiArray, [δ0..δ3[rad], s0..s3[m/s]])
   pub  /hw/status            (std_msgs/String, JSON 状態)
+  pub  /hw/wheel_counts      (std_msgs/Int32MultiArray, 測定輪 [F, L, R] の通算カウント。SW-69。口が決まっているときだけ)
   pub  /mission_fsm/estop    (std_msgs/Empty, 配線の非常停止ボタン押下中 0.5 s 周期再送)
   pub  /mission_fsm/freeze   (std_msgs/Bool, フリーズ受信機変化時に層へ伝達)
   cli  /mission_fsm/start    (std_srvs/Trigger, スタートスイッチ押下時に呼び出し)
@@ -43,7 +44,7 @@ import rclpy
 from rclpy.clock import Clock, ClockType
 from rclpy.node import Node
 from rclpy.signals import SignalHandlerOptions
-from std_msgs.msg import Bool, Empty, Float64MultiArray, Int16MultiArray, String
+from std_msgs.msg import Bool, Empty, Float64MultiArray, Int16MultiArray, Int32MultiArray, String
 from std_srvs.srv import Trigger
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
@@ -125,7 +126,12 @@ class Gateway(Node):
         self.freeze_pub_t = 0.0
         self.freeze_rx = False
         self.lost_logged = False
-        if G.switches(m):
+        # 測定輪（SW-69）：入力用 ESP32 の ENC を通算に展開して出す。計算は tracking_odom.py（スロットに触るのはここだけ＝決定事項58）
+        self.counts = G.Counts()
+        self.counts_pub = None
+        if G.enc_ready(m):
+            self.counts_pub = self.create_publisher(Int32MultiArray, args.wheel_counts, 10)
+        if G.switches(m) or self.counts_pub is not None:
             self.create_subscription(Int16MultiArray, rx_topic(m.dev_inputs), self.on_inputs, 10)
         if self.switch is not None:
             self.start_cli = self.create_client(Trigger, args.start_srv)
@@ -189,6 +195,9 @@ class Gateway(Node):
         """入力用 ESP32 の 24 スロットを受信する."""
         if len(msg.data) == G.N_SLOTS:
             self.in_rx, self.in_rx_t = list(msg.data), time.monotonic()
+            if self.counts_pub is not None:
+                total = self.counts.step(G.enc_raw(self.m, self.in_rx))
+                self.counts_pub.publish(Int32MultiArray(data=[int(v) for v in total]))
 
     def estop_button(self):
         """配線の非常停止ボタンが押下中と確定しているか返す（SW-71）."""
@@ -518,6 +527,7 @@ def main():
     ap.add_argument('--cmd', default='/drive/module_cmd')
     ap.add_argument('--state', default='/drive/module_state')
     ap.add_argument('--status', default='/hw/status')
+    ap.add_argument('--wheel-counts', default='/hw/wheel_counts', help='測定輪の通算カウントを出すトピック')
     ap.add_argument('--estop', default='/mission_fsm/estop')
     ap.add_argument('--freeze', default='/mission_fsm/freeze')
     args = ap.parse_args(rclpy.utilities.remove_ros_args(sys.argv)[1:])
