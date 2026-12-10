@@ -1037,8 +1037,8 @@ private:
                         moved, moved / kDriveGear * 180.0 / M_PI, drive_.state());
         }
 
-        // 1秒ごとに様子を表示
-        if (now - last_print_ >= 1s) {
+        // 0.25秒ごとに様子を表示(操舵の追従を細かく見るため。2026-12-03 に1秒から変えた)
+        if (now - last_print_ >= 250ms) {
             last_print_ = now;
             // 速度制御の時は、操舵へ送っている速度と内部の位置も出す
             char extra[192] = "";

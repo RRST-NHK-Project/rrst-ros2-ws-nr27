@@ -1,0 +1,84 @@
+/*
+infinite_tools : 独ステ4輪の、ROS に依存しない計算(説明は include/br_swervedrive_extended_edition/infinite_tools.hpp)
+
+Copyright (c) 2026 RRST-NHK-Project
+SPDX-License-Identifier: MIT
+*/
+#include "br_swervedrive_extended_edition/infinite_tools.hpp"
+#include "br_swervedrive_extended_edition/zakinema.h" 
+#include <algorithm>
+#include <cmath>
+
+namespace infinite_drive {
+
+ChassisCmd stick_to_chassis(double heading, double trans, double rot, double max_mps, double max_radps) {
+    ChassisCmd c;
+    // heading は右が +(時計回り)。ROS の y は左が + なので符号を変える
+    c.vx = trans * max_mps * std::cos(heading);
+    c.vy = -trans * max_mps * std::sin(heading);
+    // 右に倒すと時計回り = ROS の回転では −
+    c.omega = -rot * max_radps;
+    return c;
+}
+
+WheelTargets inverse_kinematics(const ChassisCmd &cmd, double wheelbase_m, double track_m, double min_speed) {
+    // zakinema の並び(0=左前 1=右前 2=左後 3=右後)は、このパッケージの輪1〜輪4 と同じ
+    const std::array<WheelCmd, 4> ik = SwerveDrive_IK(cmd.vx, cmd.vy, cmd.omega, wheelbase_m, track_m);
+    WheelTargets out;
+    for (int i = 0; i < kWheelCount; ++i) {
+        out[i].speed = ik[i].speed;
+        out[i].valid = out[i].speed >= min_speed;
+        // zakinema の向きは左が +(ROS の決まり)。このパッケージの車輪の向きは右が + なので符号を変える
+        out[i].heading = out[i].valid ? -ik[i].angle : 0.0;
+        if (!out[i].valid) {
+            out[i].speed = 0.0;
+        }
+    }
+    return out;
+}
+
+double normalize_speeds(WheelTargets &targets, double max_speed) {
+    double top = 0.0;
+    for (const auto &t : targets) {
+        top = std::max(top, t.speed);
+    }
+    if (max_speed <= 0.0 || top <= max_speed) {
+        return 1.0;
+    }
+    const double scale = max_speed / top;
+    for (auto &t : targets) {
+        t.speed *= scale;
+    }
+    return scale;
+}
+
+TurnResult decide_turn(double cur, bool reversed, double heading, double threshold) {
+    TurnResult r;
+    const double travel = cur + (reversed ? M_PI : 0.0); // 今の進む向き
+    double d = std::remainder(heading - travel, 2.0 * M_PI);
+    r.request = d;
+    r.reversed = reversed;
+    if (std::abs(d) > threshold) {
+        r.reversed = !reversed;
+        r.flipped = true;
+        d = std::remainder(d + M_PI, 2.0 * M_PI); // 逆転した後の、進む向きからのずれ
+    }
+    r.target = cur + d;
+    return r;
+}
+
+double limit_for_coupling(double drive_target, double coupling, double limit) {
+    return std::clamp(drive_target, -limit - coupling, limit - coupling);
+}
+
+double ramp(double current, double target, double step) {
+    if (target > current + step) {
+        return current + step;
+    }
+    if (target < current - step) {
+        return current - step;
+    }
+    return target;
+}
+
+} // namespace infinite_drive

@@ -57,6 +57,8 @@ constexpr double kSteerLimitRad = 11.5; // 操舵モータの目標の範囲[rad
 // 操舵(車輪の向きの値)
 // 車輪の向きを変える速さの上限は、damiao_driver_node のモータ1の上限(45.6rad/s)の何割かで決める
 // 50% = モータ22.8rad/s = 車輪の向き約6.0rad/s(約347°/秒)。打ち消しの分は最大で約4.1rad/s(× 0.68)になる
+// (2026-12-03: 85%・75%・65% も試したが、止まる所で 82°・32°・30° 行き過ぎた(減速は車輪の向きで約1200°/s² が限界で、
+//  P 制御の減速が間に合わない)ので 50% に戻した。上げるなら、止まりきれる速さに抑える処理を先に入れる)
 constexpr double kSteerDriverLimitRadps = 45.6; // damiao_driver_node のモータ1の速度の上限[rad/s]
 constexpr double kSteerSpeedRatio = 0.50;       // その何割で回すか
 constexpr double kSteerSpeedRadps =
@@ -115,7 +117,7 @@ constexpr int16_t kOriginDetected = 2;    // 2 = 原点(黒線がON)
 constexpr double kOriginTimeoutSec = 0.5; // センサーの値がこれ以上古ければ使わない
 constexpr double kHomingFastRadps = 3.5;  // 原点を探す時の車輪の向きの速さ[rad/s](約200°/s)
                                           // → モータでは約13.2rad/s(上限45.6の約3割)
-constexpr double kHomingSlowRadps = 0.3;  // 見つけた後、合わせ直す時の速さ[rad/s](約17°/s)
+constexpr double kHomingSlowRadps = 0.5;  // 見つけた後、合わせ直す時の速さ[rad/s](約29°/s。2026-12-03 に 0.3 から変えた)
 // 速く探して見つけた後に戻る量[rad](車輪の向き)。
 // 速く回している時の行き過ぎがこれより大きくても、戻った所で止まってセンサーの値を待つので原点はずれない
 // (まだONならさらに戻る)。ただ、行き過ぎがセンサーの幅+この量より大きいと、端まで
