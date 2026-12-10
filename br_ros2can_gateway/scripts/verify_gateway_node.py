@@ -35,23 +35,6 @@ TESTS = []
 _NOTE = []
 
 
-def layer_scripts():
-    """
-    作戦の層（robocon2027_sim の mission_fsm.py）の置き場所を返す（無ければ None）.
-
-    層は dev_ws（非公開）にあり、このパッケージだけを入れたワークスペースには無い。
-    """
-    cands = [os.path.join(HERE, '..', '..', 'robocon2027_sim', 'scripts')]
-    try:
-        from ament_index_python.packages import get_package_prefix
-        cands.insert(0, os.path.join(
-            get_package_prefix('robocon2027_sim'), 'lib', 'robocon2027_sim'))
-    except Exception:                       # noqa: BLE001  ament に見つからない
-        pass
-    return next((os.path.realpath(c) for c in cands
-                 if os.path.isfile(os.path.join(c, 'mission_fsm.py'))), None)
-
-
 def case(name):
     """試験ケースを登録するデコレータ."""
     def deco(fn):
@@ -101,7 +84,7 @@ class Proc:
 
 
 def main():
-    """結合試験ベンチを起動し、全 25 項目を実行する."""
+    """結合試験ベンチを起動し、全 29 項目を実行する."""
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument(
@@ -122,7 +105,7 @@ def main():
     from nav_msgs.msg import Odometry
     from rclpy.clock import Clock, ClockType
     from rclpy.node import Node
-    from rclpy.qos import DurabilityPolicy, QoSPresetProfiles, QoSProfile, ReliabilityPolicy
+    from rclpy.qos import QoSPresetProfiles
     from std_msgs.msg import Bool, Empty, Float64MultiArray, Int16MultiArray, String
     from std_srvs.srv import Trigger
     import yaml
@@ -149,6 +132,13 @@ def main():
             self.tx_zero_t = {}
             self.rx = {}
             self.truth = None
+            self.truth_t = None
+            self.roll = [0.0] * m.n     # 模擬の車輪が転がった量 [m]（周速を足したもの）
+            self.roll_max = 0.0
+            self.delta_log = None       # リストなら、模擬のステア角 [rad] を残す
+            self.module = None          # 逆運動学ノードの代わりに出す [δ.., s..]（None は出さない）
+            self.drive_log = None       # リストなら、駆動の指令を (時刻, 1台目の目標 [rad/s]) で残す
+            self.module_pub = self.create_publisher(Float64MultiArray, '/drive/module_cmd', 10)
             self.odom = self.create_publisher(
                 Odometry, '/odom', QoSPresetProfiles.SENSOR_DATA.value)
             self.cmd_pub = self.create_publisher(Twist, '/cmd_vel', 10)
@@ -156,11 +146,11 @@ def main():
             self.freeze = self.create_publisher(Bool, '/mission_fsm/freeze', 10)
             self.fault = self.create_publisher(Int16MultiArray, '/ros2can_fake/fault', 10)
             self.runaway = self.create_publisher(Float64MultiArray, '/ros2can_fake/runaway', 10)
+            self.stall = self.create_publisher(Float64MultiArray, '/ros2can_fake/stall', 10)
             self.create_subscription(Twist, '/cmd_vel_plant', self.on_plant, 10)
             self.create_subscription(String, '/hw/status', self.on_status, 10)
             self.create_subscription(
-                Float64MultiArray, '/ros2can_fake/state',
-                lambda msg: setattr(self, 'truth', list(msg.data)), 10)
+                Float64MultiArray, '/ros2can_fake/state', self.on_truth, 10)
             for d in (m.dev_steer, m.dev_drive):
                 self.create_subscription(
                     Int16MultiArray, f'/serial_tx_{d}',
@@ -173,28 +163,34 @@ def main():
             self.create_service(Trigger, '/mission_fsm/start', self.on_layer_start)
             self.press = self.create_client(Trigger, '/ros2can_fake/press_start')
             self.hold_pub = self.create_publisher(Bool, '/ros2can_fake/start_switch', 10)
-            self.team_sw = self.create_publisher(String, '/ros2can_fake/team_switch', 10)
             self.estop_btn = self.create_publisher(Bool, '/ros2can_fake/estop_button', 10)
             self.freeze_rx = self.create_publisher(Bool, '/ros2can_fake/freeze_receiver', 10)
             self.inputs_off = self.create_publisher(Bool, '/ros2can_fake/inputs_off', 10)
             self.layer_estop = 0
             self.layer_freeze = []
-            self.team = None
             self.create_subscription(
                 Empty, '/mission_fsm/estop',
                 lambda _m: setattr(self, 'layer_estop', self.layer_estop + 1), 10)
             self.create_subscription(
                 Bool, '/mission_fsm/freeze', lambda msg: self.layer_freeze.append(msg.data), 10)
-            latched = QoSProfile(
-                depth=1, reliability=ReliabilityPolicy.RELIABLE,
-                durability=DurabilityPolicy.TRANSIENT_LOCAL)
-            self.create_subscription(
-                String, '/hw/team', lambda msg: setattr(self, 'team', msg.data), latched)
             steady = Clock(clock_type=ClockType.STEADY_TIME)
             self.create_timer(0.02, self.send_odom, clock=steady)
             self.create_timer(0.05, self.send_cmd, clock=steady)
 
+        def on_truth(self, msg):
+            now = time.monotonic()
+            self.truth = list(msg.data)
+            if self.delta_log is not None:
+                self.delta_log.append(self.truth[:m.n])
+            if self.truth_t is not None:
+                dt = min(now - self.truth_t, 0.1)
+                self.roll = [r + s * dt for r, s in zip(self.roll, self.truth[m.n:])]
+                self.roll_max = max(self.roll_max, max(abs(r) for r in self.roll))
+            self.truth_t = now
+
         def send_odom(self):
+            if self.module is not None:
+                self.module_pub.publish(Float64MultiArray(data=self.module))
             t = time.monotonic() - self.t0
             msg = Odometry()
             msg.header.stamp.sec, msg.header.stamp.nanosec = int(t), int((t % 1.0) * 1e9)
@@ -217,6 +213,8 @@ def main():
 
         def on_tx(self, dev, msg):
             self.tx[dev] = list(msg.data)
+            if dev == m.dev_drive and self.drive_log is not None:
+                self.drive_log.append((time.monotonic(), msg.data[1] * G.VEL_LSB))
             if not any(msg.data):
                 self.tx_zero_t[dev] = time.monotonic()
 
@@ -285,7 +283,7 @@ def main():
             self.freeze.publish(msg)
 
         def put(self, pub, value):
-            msg = String() if isinstance(value, str) else Bool()
+            msg = Bool()
             msg.data = value
             pub.publish(msg)
 
@@ -381,6 +379,35 @@ def main():
         b.set_freeze(False)
         b.until(lambda: b.mode('run') and b.moving(0.3, 0.0, 0.0), 2.0, '解けても走らない')
         note(f'止まるまで {dt * 1000:.0f} ms。モータは有効のまま（状態 1）')
+
+    @case('ステアが回っている途中のフリーズ：ステアも車輪も止まり、往復しない・暴走と取り違えない')
+    def _():
+        worst, caught = 0.0, 0
+        for k in range(12):
+            b.delta_log = []
+            b.cmd = (0.0, 0.3, 0.0) if k % 2 == 0 else (0.3, 0.0, 0.0)
+            b.spin(0.06 + 0.015 * k)                    # 90° を 0.2 s で回す途中の、いろいろな所で止める
+            b.set_freeze(True)
+            try:
+                b.until(lambda: b.mode('hold', 'freeze'), 1.0, '保たない')
+                log = b.delta_log[-4:]
+                caught += len(log) == 4 and abs(G.wrap(log[-1][0] - log[0][0])) > math.radians(5.0)
+                b.spin(0.3)
+                b.delta_log = []
+                b.spin(0.5)
+                log, b.delta_log = b.delta_log, None
+                worst = max(worst, max(
+                    abs(G.wrap(row[i] - log[0][i])) for row in log for i in range(m.n)))
+                check(b.mode('hold', 'freeze'), f'保つ間に変わった {b.status}')
+                check(b.stopped(), f'保つ間に動いた {b.fmt()}')
+            finally:
+                b.set_freeze(False)
+            b.until(lambda: b.mode('run') and b.moving(*b.cmd), 3.0, '解けても走らない')
+        check(caught >= 3, f'回っている途中で止められたのが {caught} 回しかない（試験の時刻が合っていない）')
+        check(math.degrees(worst) < 0.5, f'保つ間にステアが {math.degrees(worst):.1f}° 往復した')
+        note(f'12 回止めた（うち回っている途中 {caught} 回）。保つ間のステアの動きは最大 {math.degrees(worst):.2f}°')
+        b.cmd = (0.3, 0.0, 0.0)
+        b.until(lambda: b.moving(0.3, 0.0, 0.0), 3.0, '前へ戻らない')
 
     @case('非常停止：脱力し、離しても次の合図まで脱力。押している間は合図を断る')
     def _():
@@ -496,6 +523,33 @@ def main():
         b.run_again()
         note(f'断った理由：{res.message}')
 
+    @case('駆動の固まり（有効なまま 4 N·m を出して回らない）：0.5 s 続いたら脱力し、直っても次の合図まで脱力')
+    def _():
+        def put(torque):
+            b.stall.publish(Float64MultiArray(data=[float(m.dev_drive), 1.0, float(torque)]))
+
+        t = time.monotonic()
+        put(m.stall_torque - 0.1)
+        b.spin(1.5)
+        check(b.mode('run'), f'しきい値の手前で止めた {b.status}')
+        put(0.0)
+        b.spin(0.3)
+        t = time.monotonic()
+        put(4.0)
+        b.until(lambda: b.mode('relax', 'stall:1'), 1.5, '固まりを見つけない')
+        dt = time.monotonic() - t
+        check(0.45 <= dt <= 0.9, f'脱力するまで {dt:.3f} s')
+        b.until(b.tx_all_zero, 0.5, '脱力を送らない')
+        put(0.0)
+        b.spin(1.0)
+        check(
+            b.mode('relax') and not b.status['armed'] and b.stopped(),
+            f'合図なしで戻った（{b.status}・{b.fmt()}）')
+        b.run_again()
+        note(
+            f'注入してから脱力を送るまで {dt * 1000:.0f} ms。'
+            f'{m.stall_torque - 0.1:.1f} N·m では 1.5 s 続いても止めない')
+
     @case('ステアを同じ向きへ回し続けても、範囲（±135°）の中で車輪を反転して向きを作る。模擬は脱力しない')
     def _():
         b.flags_seen.clear()
@@ -524,6 +578,83 @@ def main():
                 f'内部の位置は最大 {worst:.1f} rad（範囲 ±{m.steer_pos_limit:g}）')
         b.cmd = (0.3, 0.0, 0.0)
         b.until(lambda: b.moving(0.3, 0.0, 0.0), 3.0, '前へ戻らない')
+
+    def fresh():
+        """上げ直した仲介ノードの状態が届き、模擬のラッチが解けているか返す."""
+        st = b.status
+        return (st is not None and st['pid'] == procs['gw'].p.pid and bool(st['motor_status'])
+                and all(v in (G.ST_RELAX, G.ST_ON) for v in st['motor_status']))
+
+    @case('操舵だけ 90° 回したときの車輪の転がり：打ち消すと、打ち消さないときの 1/3 以下で、後に残らない')
+    def _():
+        procs.pop('ik').stop()
+        with open(G.DEFAULT_PATH, encoding='utf-8') as f:
+            d = yaml.safe_load(f)
+        for row in d['motors']['drive']:
+            row['coupling'] = 0
+        off = os.path.join(logdir, 'hw_no_coupling.yaml')
+        with open(off, 'w', encoding='utf-8') as f:
+            yaml.safe_dump(d, f, allow_unicode=True)
+        got = {}
+        for name, extra in (('無し', ['--map', off]), ('あり', [])):
+            b.module = [0.0] * (2 * m.n)
+            start('gw', 'gateway_node.py', *extra)
+            b.until(fresh, 10.0, '仲介ノードの状態が出ない')
+            check(b.call_arm().success, '合図を断られた')
+            b.until(lambda: b.mode('run') and not b.status['drive_wait'], 3.0, '走る形にならない')
+            worst, left = 0.0, 0.0
+            for deg in (90.0, 0.0, -90.0, 0.0):
+                b.roll, b.roll_max = [0.0] * m.n, 0.0
+                b.module = [math.radians(deg)] * m.n + [0.0] * m.n
+                b.until(
+                    lambda: b.truth is not None and all(
+                        abs(G.wrap(x - math.radians(deg))) < 0.01 for x in b.truth[:m.n]),
+                    3.0, f'{deg}° へ向かない')
+                b.spin(0.4)
+                worst = max(worst, b.roll_max)
+                left = max(left, max(abs(r) for r in b.roll))
+            got[name] = (worst * 1000, left * 1000)
+        b.module = None
+        # 表から出した転がり：90° × 上の歯車 ÷ 駆動の比 × 半径
+        want = math.pi / 2 * m.drive_top_gear / m.drive_gear * m.wheel_radius * 1000
+        check(abs(got['無し'][1] - want) < 6.0, f"打ち消し無しの転がり {got['無し']} mm（計算 {want:.1f} mm）")
+        check(got['あり'][0] <= got['無し'][0] / 3.0, f'打ち消しが足りない {got} mm')
+        # 模擬は 20 ms ごとに進み、ステアの速さは加速なしで段になる。読みが1回ずれるとその分が残る（実機は 200 Hz の台形）
+        one = (m.steer_vel_limit / m.steer_gear * 0.02 * m.drive_top_gear / m.drive_gear
+               * m.wheel_radius * 1000)
+        check(got['あり'][1] <= 1.5 * one, f'回した後に転がりが残る {got} mm（1回分 {one:.1f} mm）')
+        note(
+            f"無し 最大 {got['無し'][0]:.0f}・残り {got['無し'][1]:.0f} mm（計算 {want:.0f} mm）、"
+            f"あり 最大 {got['あり'][0]:.0f}・残り {got['あり'][1]:.1f} mm（90° を4回）")
+        b.cmd = (0.0, 0.0, 0.0)
+        start('ik', 'swerve_drive.py')
+        b.spin(2.0)                     # 上流が入れ替わる間に途絶で脱力しているので、合図から走らせ直す
+        b.run_again()
+
+    @case('走り始め：ESC が有効になるまで 0.5 s かかっても、有効になるまで周速 0・その後も段が入らない')
+    def _():
+        procs.pop('gw').stop()
+        start('fake', 'ros2can_fake.py', '--enable-delay', '0.5')
+        b.cmd = (1.0, 0.0, 0.0)
+        start('gw', 'gateway_node.py')
+        b.until(fresh, 10.0, '仲介ノードの状態が出ない')
+        b.drive_log = []
+        t = time.monotonic()
+        check(b.call_arm().success, '合図を断られた')
+        b.until(lambda: b.mode('run') and b.moving(1.0, 0.0, 0.0), 5.0, '走らない')
+        log, b.drive_log = b.drive_log, None
+        first = next(x for x, w in log if w != 0.0) - t
+        step = max(abs(b1 - a1) for (_, a1), (_, b1) in zip(log, log[1:]))
+        cap = m.drive_start_accel * 0.02 / m.wheel_radius * m.drive_gear
+        check(first >= 0.45, f'有効になる前に周速を送った（合図から {first:.2f} s）')
+        check(step <= 3.0 * cap, f'1回の変わり {step:.2f} rad/s（1周期の上限 {cap:.2f}）')
+        note(
+            f'合図から {first:.2f} s 後に動き出し、1回の変わりは最大 {step:.2f} rad/s'
+            f'（1.0 m/s は {1.0 / m.wheel_radius * m.drive_gear:.1f} rad/s）')
+        start('fake', 'ros2can_fake.py')
+        b.until(lambda: b.mode('relax'), 3.0, '模擬を上げ直して脱力しない')
+        b.spin(1.0)
+        b.run_again()
 
     @case('終わるとき（SIGINT）は脱力を送ってから終わる')
     def _():
@@ -644,6 +775,10 @@ def main():
         check(
             b.start_calls == 1 and b.status['start']['count'] == 1,
             f"層を呼んだ回数 {b.start_calls}・数えた回数 {b.status['start']}")
+        # 合図を断るのは、出力軸が runaway.reverse_diff 以上で回っているとき（V2 で 0.41 m/s）
+        fast = 1.2 * m.runaway_diff / m.drive_gear * m.wheel_radius
+        b.cmd = (fast, 0.0, 0.0)
+        b.until(lambda: b.moving(fast, 0.0, 0.0), 3.0, '速くならない')
         b.press_start()
         b.spin(0.5)
         check(
@@ -683,7 +818,7 @@ def main():
         b.plant = b.status = None
         for pub in (b.estop_btn, b.freeze_rx, b.inputs_off):
             b.put(pub, False)
-        start('fake', 'ros2can_fake.py', '--team', 'red')
+        start('fake', 'ros2can_fake.py')
         start('ik', 'swerve_drive.py')
         start('gw', 'gateway_node.py', *gw_args, *(['--map', yaml_path] if yaml_path else []))
         b.cmd = (0.3, 0.0, 0.0)
@@ -768,49 +903,14 @@ def main():
             'モータは有効のまま。消えたら false を1回、合図なしで走る')
         stop_all()
 
-    @case('陣営スイッチ（SW-71）：/hw/team に red・blue を出し、入力の帰還が途切れたら空にする。層の read_team_switch が読む')
+    @case('入力の帰還の途絶（input_rules.lost）：ignore は走り続け、hold は速度 0 で保って戻れば走る、relax は脱力して合図まで戻らない')
     def _():
-        b.team = None
         inputs_stack('--auto-arm', yaml_path=rules_yaml('lost_ignore.yaml', lost='ignore'))
-        b.until(lambda: b.team == 'red', 2.0, '/hw/team が red にならない')
-        b.put(b.team_sw, 'blue')
-        b.until(lambda: b.team == 'blue', 1.0, '/hw/team が blue にならない')
-        got = [b.team]
         b.put(b.inputs_off, True)
-        b.until(lambda: b.team == '', 1.0, '入力が途切れても /hw/team が空にならない')
-        check(b.mode('run'), f'入力の途絶（lost: ignore）で走りを止めた {b.status}')
+        b.spin(1.0)
+        check(b.mode('run') and b.moving(0.3, 0.0, 0.0), f'ignore で走りを止めた {b.status}')
         b.put(b.inputs_off, False)
-        b.until(lambda: b.team == 'blue', 1.0, '入力が戻っても /hw/team が戻らない')
-        b.cmd = (0.0, 0.0, 0.0)
-        b.until(b.stopped, 2.0, '止まらない')
-        layer = layer_scripts()
-        if layer is None:
-            note(f'red → {got[0]} → 途切れて空 → 戻る。lost: ignore では走りを止めない。'
-                 '層（robocon2027_sim）が無いので read_team_switch は確かめていない')
-            stop_all()
-            return
-        code = (
-            f'import sys; sys.path.insert(0, {layer!r}); '
-            'import mission_fsm as mf; print(mf.read_team_switch() or "unknown")'
-        )
-        out = subprocess.run(
-            [sys.executable, '-c', code], capture_output=True, text=True, timeout=30
-        ).stdout.strip()
-        check(out.endswith('blue'), f'層の read_team_switch が {out!r}（blue のはず）')
-        b.put(b.inputs_off, True)
-        b.until(lambda: b.team == '', 1.0, '/hw/team が空にならない')
-        out2 = subprocess.run(
-            [sys.executable, '-c', code], capture_output=True, text=True, timeout=30
-        ).stdout.strip()
-        check(out2.endswith('unknown'), f'入力が途切れているのに read_team_switch が {out2!r}（unknown のはず）')
-        b.put(b.inputs_off, False)
-        note(
-            f'red → {got[0]} → 途切れて空 → 戻る。層の read_team_switch は '
-            f'{out.split()[-1]}・途切れている間は {out2.split()[-1]}。lost: ignore では走りを止めない')
         stop_all()
-
-    @case('入力の帰還の途絶（input_rules.lost）：hold は速度 0 で保って戻れば走る、relax は脱力して合図まで戻らない')
-    def _():
         inputs_stack('--auto-arm', yaml_path=rules_yaml('lost_hold.yaml', lost='hold'))
         b.put(b.inputs_off, True)
         b.until(lambda: b.mode('hold', 'input_lost') and b.stopped(), 1.0, 'hold で保たない')
@@ -824,7 +924,7 @@ def main():
         b.spin(1.0)
         check(b.mode('relax') and b.stopped(), f'relax で戻っただけで走った {b.status}')
         b.run_again()
-        note('hold：途切れて保つ → 戻って走る。relax：途切れて脱力 → 戻っても脱力 → 合図で走る')
+        note('ignore：途切れても走る。hold：途切れて保つ → 戻って走る。relax：途切れて脱力 → 戻っても脱力 → 合図で走る')
         stop_all()
 
     @case('割り当て表が機体と食い違うと、動きに出る（模擬の側だけ駆動1台の向きを逆にする）')

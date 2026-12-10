@@ -13,7 +13,6 @@ BR の制御ソフトと ros2can の間に1つだけ置き、換算・暴走監�
   pub  /serial_tx_<dev>      (std_msgs/Int16MultiArray, 24要素: 単一送信元を強制)
   pub  /drive/module_state   (std_msgs/Float64MultiArray, [δ0..δ3[rad], s0..s3[m/s]])
   pub  /hw/status            (std_msgs/String, JSON 状態)
-  pub  /hw/team              (std_msgs/String, 'red'/'blue'/'' ラッチ配信)
   pub  /mission_fsm/estop    (std_msgs/Empty, 配線の非常停止ボタン押下中 0.5 s 周期再送)
   pub  /mission_fsm/freeze   (std_msgs/Bool, フリーズ受信機変化時に層へ伝達)
   cli  /mission_fsm/start    (std_srvs/Trigger, スタートスイッチ押下時に呼び出し)
@@ -21,7 +20,9 @@ BR の制御ソフトと ros2can の間に1つだけ置き、換算・暴走監�
 
 安全仕様:
   - `serial_tx_<dev>` に他ノードの publisher が見つかれば起動拒否／即脱力（other_tx）
-  - 上流・帰還の途絶、非常停止、故障、暴走（0.3 s 継続）で脱力し、次回の ~/arm まで維持
+  - 上流・帰還の途絶、非常停止、故障、暴走（0.3 s 継続）、駆動の固まり（0.5 s 継続）で脱力し、
+    次回の ~/arm まで維持
+  - 走り始めは、駆動の ESC が全部有効になるまで周速 0 で待ち、揃ってから上限を上げる
   - SIGINT/SIGTERM 時は rclpy 終了前に脱力フレームを5回送出してから閉じる
   - `--hw real` は gateway_map.yaml に仮置き項目が1つでも残っていれば起動しない
 
@@ -41,7 +42,6 @@ import time
 import rclpy
 from rclpy.clock import Clock, ClockType
 from rclpy.node import Node
-from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.signals import SignalHandlerOptions
 from std_msgs.msg import Bool, Empty, Float64MultiArray, Int16MultiArray, String
 from std_srvs.srv import Trigger
@@ -51,6 +51,7 @@ import gateway_map as G                                            # noqa: E402,
 
 STATUS_EVERY = 0.2      # 変化が無くても /hw/status を出す間隔 [s]
 OTHERS_EVERY = 0.5      # serial_tx_<id> の他送信元を監視する間隔 [s]
+DRIVE_WAIT_WARN = 1.5   # 駆動の ESC が有効にならないと警告するまでの時間 [s]（ふだんは約 0.5 s）
 ESTOP_EVERY = 0.5       # 配線非常停止ボタン押下中、層へ再送する間隔 [s]
 FREEZE_EVERY = 1.0      # フリーズ受信機が止めろの間、層へ再送する間隔 [s]
 
@@ -73,7 +74,12 @@ class Gateway(Node):
         self.args, self.m = args, m
         self.gate = G.Gate(m)
         self.watch = G.RunawayWatch(m)
+        self.stall = G.StallWatch(m)
+        self.ramp = G.StartRamp(m)
         self.drive_sent = None          # 最後の駆動速度目標 [rad/s, 出力軸]。脱力時は None
+        self.hold_pos = None            # 保ち始めたときのステアの位置 [rad]。保っていなければ None
+        self.wait_t = None              # 駆動の ESC が有効になるのを待ち始めた時刻。待っていなければ None
+        self.wait_warned = False
         self.devs = (m.dev_steer, m.dev_drive)
         self.cmd = None                 # 最後の /drive/module_cmd（[δ.., s..]）
         self.cmd_t = None
@@ -118,7 +124,6 @@ class Gateway(Node):
         self.estop_pub_t = 0.0
         self.freeze_pub_t = 0.0
         self.freeze_rx = False
-        self.team_sent = None
         self.lost_logged = False
         if G.switches(m):
             self.create_subscription(Int16MultiArray, rx_topic(m.dev_inputs), self.on_inputs, 10)
@@ -128,11 +133,6 @@ class Gateway(Node):
             self.estop_out = self.create_publisher(Empty, args.estop, 10)
         if 'freeze' in self.levels:
             self.freeze_out = self.create_publisher(Bool, args.freeze, 10)
-        if 'team' in self.levels:
-            latched = QoSProfile(
-                depth=1, reliability=ReliabilityPolicy.RELIABLE,
-                durability=DurabilityPolicy.TRANSIENT_LOCAL)
-            self.team_out = self.create_publisher(String, args.team_topic, latched)
 
         self.create_timer(
             1.0 / m.rate_hz, self.tick, clock=Clock(clock_type=ClockType.STEADY_TIME))
@@ -200,13 +200,12 @@ class Gateway(Node):
 
     # ── 機体入力の処理（SW-71） ──────────────────────────────────────
     def read_inputs(self, now):
-        """陣営・非常停止ボタン・フリーズ受信機を読み取り層へ配信する."""
+        """非常停止ボタン・フリーズ受信機を読み取り層へ配信する."""
         m = self.m
         frame = self.in_rx if self.inputs_fresh(now) else None
         reads = {
             'estop': G.estop_held(m, frame),
             'freeze': G.freeze_wanted(m, frame),
-            'team': G.team_of(m, frame),
         }
         for name, lv in self.levels.items():
             before = self.reading.get(name)
@@ -242,13 +241,6 @@ class Gateway(Node):
             self.freeze_pub_t = now
             self.freeze = True
             self.freeze_out.publish(Bool(data=True))
-        if 'team' in self.levels:
-            team = self.reading.get('team') if frame is not None else None
-            if team != self.team_sent:
-                self.team_sent = team
-                self.team_out.publish(String(data=team or ''))
-                self.get_logger().info(
-                    f"陣営スイッチ：{team or '読めない'}（{self.args.team_topic}）")
 
     def input_lost(self, now):
         """入力スイッチ口が1つ以上定義されており、帰還が途切れているか返す."""
@@ -310,6 +302,19 @@ class Gateway(Node):
         else:
             self.get_logger().warn(f'スタートスイッチ：層が断った（{res.message}）')
 
+    def note_drive_wait(self, now, waiting, rows):
+        """駆動の ESC が有効になるのを待つ間の時刻を持ち、長引いたら1回だけ警告する."""
+        if not waiting:
+            self.wait_t, self.wait_warned = None, False
+            return
+        if self.wait_t is None:
+            self.wait_t = now
+        if not self.wait_warned and now - self.wait_t > DRIVE_WAIT_WARN:
+            self.wait_warned = True
+            self.get_logger().warn(
+                f'駆動の ESC が有効にならない（{DRIVE_WAIT_WARN} s 待った。周速 0 のまま。'
+                f"状態 {[r['status'] if r else None for r in rows]}）")
+
     def spinning(self):
         """脱力中に駆動輪が暴走しきい値以上で回転しているか返す."""
         rows = G.decode(self.m, self.rx)['drive']
@@ -368,6 +373,14 @@ class Gateway(Node):
             hit = self.watch.step(now, self.drive_sent, [r['vel'] for r in dec['drive']])
             if hit is not None:
                 extra = f'runaway:{hit}'
+            stuck = self.stall.step(now, dec['drive'])
+            if stuck is not None and extra is None:
+                extra = f'stall:{stuck}'
+                row = dec['drive'][stuck]
+                self.get_logger().error(
+                    f"駆動の固まり：モジュール {stuck} がトルク {row['torque']:.2f} N·m で"
+                    f"速さ {row['vel']:.2f} rad/s（指令 {self.drive_sent[stuck]:.2f}）。"
+                    f'{m.stall_hold:g} s 続いたので脱力する')
 
         freeze = self.freeze or self.freeze_rx or (lost and m.input_lost == 'hold')
         mode, reason = self.gate.step(
@@ -379,18 +392,31 @@ class Gateway(Node):
         if self.gate.armed and not was:
             self.auto_left = 0
 
-        flags = []
+        flags, waiting = [], False
+        # ステアの帰還の速さ [rad/s、モータ側]。操舵の回転で車輪が転がる分を駆動で打ち消す
+        steer_vel = [r['vel'] if r else 0.0 for r in dec['steer']]
         if mode == 'run':
+            speeds, waiting = self.ramp.step(now, dec['drive'], self.cmd[m.n:])
             frames, flags = G.encode_run(
-                m, self.cmd[:m.n], self.cmd[m.n:], self.totals, self.zeros)
+                m, self.cmd[:m.n], speeds, self.totals, self.zeros, steer_vel)
         elif mode == 'hold':
-            frames = G.encode_hold(m, self.totals)
+            # 保ち始めの位置に決める。毎周期いまの読みに書き直すと、読みの遅れの分だけ前の位置へ戻す指令を
+            # 出し続け、回っている途中で止めたステアが往復し続ける（2026-12-03、受入検証の相 Z1 で
+            # 打ち消しも一緒に往復し、暴走と誤って判定して脱力した）
+            if self.hold_pos is None:
+                self.hold_pos = list(self.totals)
+            frames = G.encode_hold(m, self.hold_pos, steer_vel)
         else:
             frames = G.encode_relax(m)
+        if mode != 'hold':
+            self.hold_pos = None
+        self.note_drive_wait(now, waiting, dec['drive'])
 
         if mode == 'relax':
             self.drive_sent = None
             self.watch.reset()
+            self.stall.reset()
+            self.ramp.reset()
         else:
             self.drive_sent = G.drive_targets(m, frames)
         self.publish_frames(frames)
@@ -422,7 +448,7 @@ class Gateway(Node):
         status = {
             'mode': mode, 'reason': reason, 'armed': self.gate.armed, 'pid': os.getpid(),
             'flags': sorted({f'{mod}:{flag}' for mod, flag in flags}),
-            'motor_status': statuses, 'others': self.others,
+            'motor_status': statuses, 'others': self.others, 'drive_wait': waiting,
         }
         if self.switch is not None:
             status['start'] = {'pressed': self.start_pressed, 'count': self.start_count}
@@ -494,9 +520,6 @@ def main():
     ap.add_argument('--status', default='/hw/status')
     ap.add_argument('--estop', default='/mission_fsm/estop')
     ap.add_argument('--freeze', default='/mission_fsm/freeze')
-    ap.add_argument(
-        '--team-topic', default='/hw/team',
-        help='陣営スイッチの読みを出すトピック（std_msgs/String）')
     args = ap.parse_args(rclpy.utilities.remove_ros_args(sys.argv)[1:])
 
     try:

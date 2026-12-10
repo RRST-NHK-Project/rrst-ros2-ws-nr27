@@ -16,6 +16,8 @@
   <depend>nav_msgs</depend>
   <depend>geometry_msgs</depend>
   <depend>visualization_msgs</depend>
+  <depend>tf2_ros</depend>
+  <depend>ament_index_cpp</depend>
 
   <exec_depend>urg_node2</exec_depend>
   <exec_depend>rviz2</exec_depend>

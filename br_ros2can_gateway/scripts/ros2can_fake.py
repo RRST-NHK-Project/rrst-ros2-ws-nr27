@@ -10,14 +10,17 @@ ros2can ファーム（damiao.cpp / can_host プロファイル）の仕様か�
   sub  /odom              (nav_msgs/Odometry, シム時刻の拍子)
   sub  ~/fault            (std_msgs/Int16MultiArray, [dev, idx, code])
   sub  ~/runaway          (std_msgs/Float64MultiArray, [dev, idx, vel, stays])
+  sub  ~/stall            (std_msgs/Float64MultiArray, [dev, idx, torque])
   sub  ~/start_switch     (std_msgs/Bool) / ~/estop_button / ~/freeze_receiver / ~/inputs_off
-  sub  ~/team_switch      (std_msgs/String, 'red'/'blue')
   pub  /serial_rx_<dev>   (std_msgs/Int16MultiArray, 24要素: 帰還 200 Hz 実時間)
   pub  /cmd_vel_plant     (geometry_msgs/Twist, 順運動学で戻した機体速度 [m/s], [rad/s])
   pub  ~/state            (std_msgs/Float64MultiArray, 真値 [δ0..δ3[rad], s0..s3[m/s]])
   srv  ~/press_start      (std_srvs/Trigger, --press-time 秒だけ押下)
 
 時計は `/odom` のシム時刻から進め、帰還フレームは実時間 `--rx-rate` Hz で配信する。
+
+駆動の軸は操舵の回転軸の中を通っているので、操舵だけ回しても車輪が転がる（2026-12-02 に模擬へ足した）。
+  車輪の速さ = 向き × (駆動の速さ − coupling × top_gear × ステア軸の速さ) ÷ (top_gear × bevel_gear) × 半径
 """
 
 import argparse
@@ -34,7 +37,7 @@ from rclpy.clock import Clock, ClockType
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import QoSPresetProfiles
-from std_msgs.msg import Bool, Float64MultiArray, Int16MultiArray, String
+from std_msgs.msg import Bool, Float64MultiArray, Int16MultiArray
 from std_srvs.srv import Trigger
 import yaml
 
@@ -44,7 +47,7 @@ from swerve_drive import load_swerve                               # noqa: E402,
 N_SLOTS, PER_MOTOR, N_MOTORS = 24, 6, 4
 MODE_RELAX, MODE_VEL, MODE_POS = 0, 1, 2
 ST_RELAX, ST_ON, ST_LATCHED = 0, 1, 15
-POS_LSB, VEL_LSB, INTERNAL_LSB = 0.001, 0.01, 0.1
+POS_LSB, VEL_LSB, TORQUE_LSB, INTERNAL_LSB = 0.001, 0.01, 0.001, 0.1
 INT16_MIN, INT16_MAX = -32768, 32767
 DEFAULT_HW = os.path.normpath(
     os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', 'config', 'gateway_map.yaml'))
@@ -60,6 +63,24 @@ def int16(x):
     return int(clamp(round(x), INT16_MIN, INT16_MAX))
 
 
+def trapezoid(pos, vel, tgt, vel_limit, accel, dt, sub=0.001):
+    """
+    角度制御の1歩：加減速 accel [rad/s^2] の台形で tgt [rad] へ向かい、(位置, 速さ) を返す.
+
+    1歩が 20 ms と長いので、sub [s] に刻んで進める（刻まないと目標を行き過ぎる）。
+    """
+    n = max(int(math.ceil(dt / sub)), 1)
+    h = dt / n
+    for _ in range(n):
+        rem = tgt - pos
+        want = math.copysign(min(vel_limit, math.sqrt(2.0 * accel * abs(rem))), rem)
+        vel += clamp(want - vel, -accel * h, accel * h)
+        if abs(rem) <= abs(vel) * h + 1e-6 and abs(vel) <= 2.0 * accel * h:
+            return tgt, 0.0                     # 着いた
+        pos += vel * h
+    return pos, vel
+
+
 # ── ESP32・機体モデル（ROS 非依存） ──────────────────────────────────
 @dataclass
 class EspCfg:
@@ -73,6 +94,7 @@ class EspCfg:
     enable_delay: float = 0.03  # 脱力から有効化までの待ち時間 [s]
     vel_lag: float = 0.0        # 速度制御の一次遅れ時定数 [s]（0 で瞬時）
     vel_accel: float = 0.0      # 速度制御の加速度上限 [rad/s^2]（0 で制限なし）
+    pos_accel: float = 0.0      # 角度制御の加減速 [rad/s^2、モータ側]（0 で瞬時に上限の速さ）
     coast: float = 0.0          # 脱力時の惰性減衰時定数 [s]（0 で即停止）
 
 
@@ -82,6 +104,7 @@ class Motor:
 
     pos: float = 0.0            # 連続回転位置 [rad]（電源投入位置が 0）
     vel: float = 0.0            # 出力軸角速度 [rad/s]
+    servo_vel: float = 0.0      # 角度制御の台形の、いまの速さ [rad/s]（pos_accel > 0 のとき）
     mode: int = MODE_RELAX
     latched: bool = True
     pending: int = MODE_RELAX
@@ -90,6 +113,7 @@ class Motor:
     fault: int = 0              # 非ゼロで故障状態コード
     runaway: float = 0.0        # 非ゼロで注入暴走速度 [rad/s]
     runaway_stays: bool = False
+    stall: float = 0.0          # 非ゼロで、有効な間は回らずにこのトルク [N·m] を出す（固まりの注入）
 
 
 @dataclass
@@ -133,7 +157,9 @@ class Esp32:
                     mot.pending, mot.ready_at = mode, t + c.enable_delay
                 if t >= mot.ready_at:
                     mot.mode = mode
-            if mot.mode == MODE_VEL:
+            if mot.mode == MODE_VEL and mot.stall:
+                mot.vel = 0.0                   # 固まった軸（トルクだけ出る。frame を見る）
+            elif mot.mode == MODE_VEL:
                 tgt = clamp(self.cmd[o + 1] * VEL_LSB, -c.vel_max, c.vel_max)
                 decay = math.exp(-dt / c.vel_lag) if c.vel_lag > 0 else 0.0
                 nxt = tgt + (mot.vel - tgt) * decay
@@ -143,10 +169,15 @@ class Esp32:
                 mot.pos += mot.vel * dt
             elif mot.mode == MODE_POS:
                 tgt = clamp(self.cmd[o + 1] * POS_LSB, -c.pos_cmd_max, c.pos_cmd_max)
-                move = clamp(tgt - mot.pos, -vel_limit * dt, vel_limit * dt)
-                mot.pos += move
-                mot.vel = move / dt if dt > 0 else 0.0
+                before = mot.pos
+                if c.pos_accel > 0:
+                    mot.pos, mot.servo_vel = trapezoid(
+                        mot.pos, mot.servo_vel, tgt, vel_limit, c.pos_accel, dt)
+                else:
+                    mot.pos += clamp(tgt - mot.pos, -vel_limit * dt, vel_limit * dt)
+                mot.vel = (mot.pos - before) / dt if dt > 0 else 0.0    # この1歩の平均
             else:
+                mot.servo_vel = 0.0
                 mot.vel *= math.exp(-dt / c.coast) if c.coast > 0 else 0.0
                 mot.pos += mot.vel * dt
             if mot.runaway and (mot.mode == MODE_VEL or mot.runaway_stays):
@@ -165,9 +196,10 @@ class Esp32:
             else:
                 status = ST_ON if mot.mode != MODE_RELAX else ST_RELAX
             wrapped = (mot.pos + p) % (2.0 * p) - p
+            torque = mot.stall if mot.mode == MODE_VEL else 0.0
             out[i * PER_MOTOR:(i + 1) * PER_MOTOR] = [
                 status, mot.count, int16(mot.pos / INTERNAL_LSB),
-                int16(wrapped / POS_LSB), int16(mot.vel / VEL_LSB), 0,
+                int16(wrapped / POS_LSB), int16(mot.vel / VEL_LSB), int16(torque / TORQUE_LSB),
             ]
         return out
 
@@ -177,29 +209,32 @@ class Hw:
     """模擬対象のハードウェア構成（--hw-yaml から読み込む）."""
 
     wheel_radius: float
-    drive_gear: float
+    top_gear: float     # 出力軸の回転 ÷ 縦の軸の回転
+    bevel_gear: float   # 縦の軸の回転 ÷ 車輪の回転
     steer_gear: float
     dev_steer: int
     dev_drive: int
     steer: tuple        # (module, index, sign) を module 順に並べたタプル
     drive: tuple
+    coupling: tuple     # 駆動の干渉の向き（打ち消しに要る向き）。module 順
     dev_inputs: int = 0
     start_sw: tuple = None
-    team_sw: tuple = None
     estop_sw: tuple = None
     freeze_sw: tuple = None
-    team_on: str = 'blue'
     estop_on: int = 0
     freeze_on: int = 1
 
     def has_inputs(self):
         """いずれかの機体スイッチ入力が定義されているか返す."""
-        return any(
-            x is not None for x in (self.start_sw, self.team_sw, self.estop_sw, self.freeze_sw))
+        return any(x is not None for x in (self.start_sw, self.estop_sw, self.freeze_sw))
 
 
-def load_hw(path=None):
-    """gateway_map 互換 YAML からハードウェア配線・スイッチ定義を読み込む."""
+def load_hw(path=None, coupling_scale=1.0):
+    """
+    gateway_map 互換 YAML からハードウェア配線・スイッチ定義を読み込む.
+
+    coupling_scale は干渉の大きさの倍率（1 は表のとおり、0 は干渉なし、-1 は向きが逆の機体）。
+    """
     with open(path or DEFAULT_HW, encoding='utf-8') as f:
         d = yaml.safe_load(f)
 
@@ -213,16 +248,20 @@ def load_hw(path=None):
 
     rules = d.get('input_rules') or {}
     return Hw(
-        wheel_radius=float(d['wheel_radius']), drive_gear=float(d['drive']['gear']),
+        wheel_radius=float(d['wheel_radius']), top_gear=float(d['drive']['top_gear']),
+        bevel_gear=float(d['drive']['bevel_gear']),
         steer_gear=float(d['steer']['gear']), dev_steer=int(d['devices']['steer']),
         dev_drive=int(d['devices']['drive']), steer=rows('steer'), drive=rows('drive'),
-        dev_inputs=int(d['devices']['inputs']), start_sw=sw('start'), team_sw=sw('team'),
-        estop_sw=sw('estop'), freeze_sw=sw('freeze'), team_on=rules.get('team_on', 'blue'),
+        coupling=tuple(
+            coupling_scale * float(r['coupling'])
+            for r in sorted(d['motors']['drive'], key=lambda r: int(r['module']))),
+        dev_inputs=int(d['devices']['inputs']), start_sw=sw('start'),
+        estop_sw=sw('estop'), freeze_sw=sw('freeze'),
         estop_on=int(rules.get('estop_on', 0)), freeze_on=int(rules.get('freeze_on', 1)),
     )
 
 
-def input_frame(hw, start_pressed, team='red', estop=False, freeze=False):
+def input_frame(hw, start_pressed, estop=False, freeze=False):
     """入力用 ESP32 の 24 スロット配列を生成する（CAN ホストプロファイル固定並び）."""
     out = [0] * N_SLOTS
 
@@ -232,7 +271,6 @@ def input_frame(hw, start_pressed, team='red', estop=False, freeze=False):
             out[(node - 1) * 5 + (k - 1)] = int(value)
 
     put(hw.start_sw, bool(start_pressed))
-    put(hw.team_sw, team == hw.team_on)
     put(hw.estop_sw, hw.estop_on if estop else 1 - hw.estop_on)
     put(hw.freeze_sw, hw.freeze_on if freeze else 1 - hw.freeze_on)
     return out
@@ -247,10 +285,12 @@ def wheel_state(hw, steer_esp, drive_esp, start):
             for (_, idx, sign), s0 in zip(hw.steer, start)
         )
     ]
-    speeds = [
-        sign * drive_esp.motors[idx].vel / hw.drive_gear * hw.wheel_radius
-        for _, idx, sign in hw.drive
-    ]
+    speeds = []
+    for (_, idx, sign), (_, steer_idx, _), mesh in zip(hw.drive, hw.steer, hw.coupling):
+        # 縦の軸は出力軸の 1/top_gear 倍で回り、旋回部が回った分だけ傘歯車のかみ合いが転がる
+        axis = drive_esp.motors[idx].vel / hw.top_gear
+        turn = steer_esp.motors[steer_idx].vel / hw.steer_gear
+        speeds.append(sign * (axis - mesh * turn) / hw.bevel_gear * hw.wheel_radius)
     return deltas, speeds
 
 
@@ -281,13 +321,13 @@ class Ros2CanFake(Node):
                 Int16MultiArray, f'/serial_tx_{d}', lambda m, d=d: self.on_tx(d, m), 10)
         self.create_subscription(Int16MultiArray, '~/fault', self.on_fault, 10)
         self.create_subscription(Float64MultiArray, '~/runaway', self.on_runaway, 10)
+        self.create_subscription(Float64MultiArray, '~/stall', self.on_stall, 10)
         self.create_subscription(
             Odometry, args.clock_from, self.on_odom, QoSPresetProfiles.SENSOR_DATA.value)
 
         # 入力用 ESP32 の模擬（SW-71）
         self.start_hold = False
         self.start_until = 0.0
-        self.team = args.team
         self.estop_btn = False
         self.freeze_rx = False
         self.inputs_off = False
@@ -298,7 +338,6 @@ class Ros2CanFake(Node):
             self.create_subscription(
                 Bool, '~/start_switch', lambda m: setattr(self, 'start_hold', bool(m.data)), 10)
             self.create_service(Trigger, '~/press_start', self.on_press_start)
-            self.create_subscription(String, '~/team_switch', self.on_team, 10)
             self.create_subscription(
                 Bool, '~/estop_button', lambda m: setattr(self, 'estop_btn', bool(m.data)), 10)
             self.create_subscription(
@@ -310,20 +349,12 @@ class Ros2CanFake(Node):
             1.0 / args.rx_rate, self.send_rx, clock=Clock(clock_type=ClockType.STEADY_TIME))
 
         delay_msg = f'・指令の遅れ {args.tx_delay} s' if args.tx_delay > 0 else ''
-        in_msg = (
-            f'。機体の入力 serial_rx_{hw.dev_inputs}（陣営スイッチは {args.team}）'
-            if hw.has_inputs() else ''
-        )
+        in_msg = f'。機体の入力 serial_rx_{hw.dev_inputs}' if hw.has_inputs() else ''
         self.get_logger().info(
             f'ros2can の模擬：serial_tx_{hw.dev_steer}（ステア）・'
             f'serial_tx_{hw.dev_drive}（駆動）-> {args.out}。'
             f'指令が {cfg.link_timeout} s 来なければ脱力・ラッチ。'
             f'帰還 {args.rx_rate:g} Hz{delay_msg}{in_msg}')
-
-    def on_team(self, msg):
-        """模擬陣営スイッチの値を切り替える."""
-        if msg.data in ('red', 'blue'):
-            self.team = msg.data
 
     def on_press_start(self, _req, res):
         """模擬スタートスイッチを press_time 秒だけ押下状態にする."""
@@ -352,6 +383,12 @@ class Ros2CanFake(Node):
         if ok and 0 <= int(msg.data[1]) < N_MOTORS:
             mot = self.esp[int(msg.data[0])].motors[int(msg.data[1])]
             mot.runaway, mot.runaway_stays = float(msg.data[2]), bool(msg.data[3])
+
+    def on_stall(self, msg):
+        """試験用固まり注入：[デバイス ID, モータ番号, トルク [N·m]（0 で解除）]."""
+        ok = len(msg.data) == 3 and int(msg.data[0]) in self.esp
+        if ok and 0 <= int(msg.data[1]) < N_MOTORS:
+            self.esp[int(msg.data[0])].motors[int(msg.data[1])].stall = float(msg.data[2])
 
     def on_odom(self, msg):
         """/odom のシム時刻でモータを1歩進め、順運動学で機体速度を出す."""
@@ -391,7 +428,7 @@ class Ros2CanFake(Node):
             out = Int16MultiArray()
             out.data = input_frame(
                 self.hw, self.start_hold or time.monotonic() < self.start_until,
-                self.team, self.estop_btn, self.freeze_rx)
+                self.estop_btn, self.freeze_rx)
             self.in_pub.publish(out)
 
 
@@ -418,6 +455,10 @@ def main():
         '--vel-accel', type=float, default=0.0,
         help='駆動の加速度の上限 [rad/s^2]（出力軸）。0 で上限なし')
     ap.add_argument(
+        '--pos-accel', type=float, default=EspCfg.pos_accel,
+        help='ステアの角度制御の加減速 [rad/s^2]（モータ側）。0 は瞬時に上限の速さ。'
+             '84 で実測（90° 0.54 s・135° 0.64 s、BLDC 担当）に合う')
+    ap.add_argument(
         '--coast', type=float, default=0.0,
         help='脱力した車輪の速度が抜ける時定数 [s]。0 ですぐ止まる')
     ap.add_argument(
@@ -428,6 +469,10 @@ def main():
         help='角度制御の間に内部の位置がこれを超えたら脱力 [rad]。ファームのいまの値は 12.5。'
              '「範囲を外せたら」を試すときは、この2つを広げ、割り当て表の '
              'steer.pos_limit を null にする')
+    ap.add_argument(
+        '--coupling', type=float, default=1.0,
+        help='操舵と駆動の干渉の倍率。1 は割り当て表のとおり、0 は干渉なし、'
+             '-1 は打ち消しの向きが表と逆の機体（試験用）')
     ap.add_argument(
         '--tx-delay', type=float, default=0.0,
         help='PC 側（ros2can）で指令が遅れる時間 [s]。0 で遅れなし')
@@ -442,15 +487,12 @@ def main():
         '--press-time', type=float, default=0.3,
         help='~/press_start でスタートスイッチを押す時間 [s]（実時間）')
     ap.add_argument(
-        '--team', choices=('red', 'blue'), default='red',
-        help='陣営スイッチの起動の位置')
-    ap.add_argument(
         '--clock-from', default='/odom',
         help='時刻（シム時間）と拍子を取るトピック（Odometry）')
     ap.add_argument('--out', default='/cmd_vel_plant')
     args = ap.parse_args(rclpy.utilities.remove_ros_args(sys.argv)[1:])
 
-    hw = load_hw(args.hw_yaml)
+    hw = load_hw(args.hw_yaml, args.coupling)
     S = load_swerve()
     p = S.load(args.params)
     start = (
@@ -466,7 +508,8 @@ def main():
 
     cfg = EspCfg(
         link_timeout=args.link_timeout, enable_delay=args.enable_delay,
-        vel_lag=args.vel_lag, vel_accel=args.vel_accel, coast=args.coast,
+        vel_lag=args.vel_lag, vel_accel=args.vel_accel, pos_accel=args.pos_accel,
+        coast=args.coast,
         pos_cmd_max=args.pos_cmd_max, run_max=args.pos_run_max,
     )
     rclpy.init()
