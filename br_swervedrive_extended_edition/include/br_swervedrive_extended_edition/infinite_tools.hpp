@@ -64,4 +64,18 @@ double limit_for_coupling(double drive_target, double coupling, double limit);
 // 加速度の制限: current を target へ step だけ近づける
 double ramp(double current, double target, double step);
 
+// ESP32 が送る「端の番号」(serial_rx_<ID> の22番)を読む。
+//   下14bit = 端の回数(1〜16383 で回る)、bit14 = 1 なら原点に入った(OFF→ON)、0 なら抜けた(ON→OFF)。0 = まだ端が無い
+struct EdgeSeq {
+    int count = 0;
+    bool on = false;
+    bool valid = false; // 0(まだ端が無い・端を送らないファーム)なら false
+};
+EdgeSeq decode_edge_seq(int raw);
+
+// ±wrap で一周する位置 raw を、つなぎ合わせた位置の上に置き直す。
+//   ref_unwrapped・ref_raw = 同じ時の「つなぎ合わせた位置」と「±wrap の位置」(最後の帰還)。
+//   raw は ref_raw から半周(wrap)より近い所にあるとして、一番近い回り方で足す
+double unwrap_near(double ref_unwrapped, double ref_raw, double raw, double wrap);
+
 } // namespace infinite_drive

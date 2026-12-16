@@ -70,7 +70,23 @@ ros2 launch br_swervedrive_extended_edition infinite_drive.launch.py use_joy:=fa
   - どれか1輪でも見張り (固まり・暴走・位置の数え間違い・故障・返事の途絶) が働いたら、8台とも脱力してノードを終える
 - ログ: 4輪の様子は1行にまとめて `status_log_period_sec` (0.25 秒) ごと、駆動を回している間は `drive_log_period_sec` (0.1 秒) ごと
 
-## 実機の前に確かめること【仮】
+## 原点センサーの端の位置 (ESP32 で記録、試し中)
+
+ros2can のブランチ `feature/damiao-origin-edge-capture` のファームは、原点センサーの端を通った瞬間の操舵モータの位置を
+記録して送る (割り込みで時刻を取り、5ms ごとの帰還の位置と速度から計算)。PC で端に気づくまでの遅れ (約 8ms ± 5ms) の分の
+ずれが無くなる。
+
+| `serial_rx_<ID>` の枠 | 中身 |
+|---|---|
+| 21 (`origin_edge_pos_slot`) | 端の瞬間の位置 (0.001 rad、±12.5 rad で一周する値) |
+| 22 (`origin_edge_seq_slot`) | 端の番号 (下14bit = 回数、bit14 = 1 なら原点に入った。0 = まだ無い) |
+| 23 (`origin_slot`) | 今の ON/OFF (今までどおり) |
+
+- 原点合わせ: ゆっくり合わせ直す時に届いた「原点に入った端」の位置を原点にする。ログに「ESP32が記録した端の位置」と出る
+- 原点の通過: その位置でずれを出す。`origin_edge_correct_max_radps` (3.0 rad/s ≒ 172°/s) 以下で通った時に直す。ログに `[ESP32の記録]` と出る
+- 古いファーム (22番が 0 のまま) の時は、今までどおり PC で見積もる (`[見積もり]`)
+
+
 
 - 輪ごとの `steer_signs`・`drive_signs`・`drive_coupling` の向き (取り付けが鏡写しなら変わる)、`origin_offset_deg`
 - 寸法 `wheelbase_m`・`track_m`、V2 の車輪の直径

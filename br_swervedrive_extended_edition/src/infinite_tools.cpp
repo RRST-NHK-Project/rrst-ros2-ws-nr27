@@ -5,7 +5,7 @@ Copyright (c) 2026 RRST-NHK-Project
 SPDX-License-Identifier: MIT
 */
 #include "br_swervedrive_extended_edition/infinite_tools.hpp"
-#include "br_swervedrive_extended_edition/zakinema.h" 
+#include "br_swervedrive_extended_edition/zakinema.h"
 #include <algorithm>
 #include <cmath>
 
@@ -69,6 +69,21 @@ TurnResult decide_turn(double cur, bool reversed, double heading, double thresho
 
 double limit_for_coupling(double drive_target, double coupling, double limit) {
     return std::clamp(drive_target, -limit - coupling, limit - coupling);
+}
+
+EdgeSeq decode_edge_seq(int raw) {
+    EdgeSeq e;
+    if (raw <= 0) {
+        return e;
+    }
+    e.count = raw & 0x3FFF;
+    e.on = (raw & 0x4000) != 0;
+    e.valid = e.count != 0;
+    return e;
+}
+
+double unwrap_near(double ref_unwrapped, double ref_raw, double raw, double wrap) {
+    return ref_unwrapped + std::remainder(raw - ref_raw, 2.0 * wrap);
 }
 
 double ramp(double current, double target, double step) {

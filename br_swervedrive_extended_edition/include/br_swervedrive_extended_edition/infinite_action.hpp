@@ -86,6 +86,9 @@ struct Params {
     double drive_enable_warn_sec = 0.0;
     // 原点
     size_t origin_slot = 23;
+    size_t origin_edge_pos_slot = 21;           // ESP32 が端の瞬間の位置を入れる枠(0.001rad、±12.5rad)
+    size_t origin_edge_seq_slot = 22;           // ESP32 が端の番号を入れる枠(decode_edge_seq)
+    double origin_edge_correct_max_radps = 0.0; // 端の位置が届く時に、補正してよい速さの上限(車輪の向き)
     int origin_empty = 1;
     int origin_detected = 2;
     double origin_timeout_sec = 0.0;
@@ -262,11 +265,13 @@ private:
 
     // 原点センサーの端を通るたびに、数えている位置とのずれをログに出し、原点の端をゆっくり通った時だけ直す
     // (1輪の時と同じ。反対の端はセンサーの幅を出すだけ)
-    void origin_pass(bool on);
+    //   pos_at_edge = 端を通った時の操舵モータの位置(つなぎ合わせた値)。exact = ESP32 が記録した位置か
+    //   (false なら、PC で見積もった位置。遅れの分がずれる)
+    void origin_pass(bool on, double pos_at_edge, bool exact);
     // 始めた後か(start() で操舵の位置を確定した後)
     bool started_flag() const { return stuck_check_time_ != Clock::time_point{}; }
 
-    void homing_done(double edge_motor_pos);
+    void homing_done(double edge_motor_pos, bool exact);
 
     // 操舵モータの今の位置[rad](つなぎ合わせた位置。何周でも)
     double steer_pos() const { return steer_.position_unwrapped(); }
@@ -303,6 +308,13 @@ private:
     bool settle_started_{false};
     Clock::time_point settle_since_{};
     double steer_origin_pos_{0.0};
+    // ESP32 が記録した端の瞬間の位置(ファームが対応していれば。ブランチ feature/damiao-origin-edge-capture)
+    bool edge_supported_{false};          // 端の番号が届いたことがあるか
+    int edge_seen_seq_{-1};               // 最後に見た端の番号(−1 = まだ見ていない)
+    bool edge_on_{false};                 // 最後の端: true = 原点に入った
+    double edge_pos_{0.0};                // 最後の端の位置(操舵モータ、つなぎ合わせた値)[rad]
+    Clock::time_point edge_time_{};       // 最後の端を受け取った時刻
+    Clock::time_point fine_seek_since_{}; // 原点合わせの「ゆっくり合わせ直し」を始めた時刻
     // 操舵
     double steer_zero_{0.0};
     double steer_target_{0.0};

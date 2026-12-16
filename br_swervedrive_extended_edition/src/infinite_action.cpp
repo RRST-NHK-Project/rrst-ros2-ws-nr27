@@ -274,6 +274,9 @@ Swerve1Unit::HomingResult Swerve1Unit::homing_step(Clock::time_point now, std::s
         }
         if (!origin_on_) {
             homing_ = Homing::kSeek;
+            if (homing_fine_) {
+                fine_seek_since_ = now; // ここから後に届いた「原点に入った端」を原点にする
+            }
         } else {
             steer_target_ -= steer_sign_ * step;
             ff = -move;
@@ -282,7 +285,11 @@ Swerve1Unit::HomingResult Swerve1Unit::homing_step(Clock::time_point now, std::s
     case Homing::kSeek: // +向きに回して、ONになる所を探す
         if (origin_on_) {
             if (homing_fine_) {
-                homing_done(steer_pos());
+                // ESP32 が「原点に入った端」の位置を記録していれば、それを原点にする(遅れが無い)。
+                // 無ければ(古いファーム)、今の位置(遅れの分だけ先へ進んでいる)
+                const bool exact = edge_supported_ && edge_on_ && edge_time_ >= fine_seek_since_ &&
+                                   fine_seek_since_ != Clock::time_point{};
+                homing_done(exact ? edge_pos_ : steer_pos(), exact);
                 return HomingResult::kDone;
             }
             // 速く回していたので少し行き過ぎている → ゆっくり抜けてから合わせ直す
@@ -406,15 +413,35 @@ void Swerve1Unit::sensor_callback(const std_msgs::msg::Int16MultiArray::SharedPt
     if (msg->data.size() <= p_.origin_slot) {
         return;
     }
+    const auto now = Clock::now();
+    // ESP32 が記録した端の瞬間の位置(22番の番号が変わったら、21番の位置を読む)。
+    // 起動した時にもう入っている番号は、前の端なので使わない
+    if (msg->data.size() > std::max(p_.origin_edge_pos_slot, p_.origin_edge_seq_slot)) {
+        const int seq_raw = msg->data[p_.origin_edge_seq_slot];
+        const EdgeSeq e = decode_edge_seq(seq_raw);
+        if (e.valid) {
+            edge_supported_ = true;
+            if (edge_seen_seq_ >= 0 && seq_raw != edge_seen_seq_) {
+                const double raw_pos = msg->data[p_.origin_edge_pos_slot] * 0.001;
+                edge_on_ = e.on;
+                edge_pos_ = unwrap_near(steer_pos(), steer_.position(), raw_pos, p_.pos_wrap_rad);
+                edge_time_ = now;
+                origin_pass(e.on, edge_pos_, true);
+            }
+            edge_seen_seq_ = seq_raw;
+        }
+    }
     const int raw = msg->data[p_.origin_slot];
     if (raw != p_.origin_empty && raw != p_.origin_detected) {
         origin_valid_ = false; // 0 = 原点センサーを読まないファーム
         return;
     }
-    const auto now = Clock::now();
     const bool on = (raw == p_.origin_detected);
-    if (origin_ok(now) && on != origin_on_) {
-        origin_pass(on); // 切り替わった(センサーの端を通った)
+    if (!edge_supported_ && origin_ok(now) && on != origin_on_) {
+        // 端の位置を送らない(古い)ファーム: 切り替わりに気づいた時の位置から見積もる。
+        // 位置の帰還は20msごとなので、最後に届いてからの分を速さで足して、端を通った時の位置にする
+        const double pos_est = steer_pos() + steer_.velocity() * std::clamp(steer_.state_age(), 0.0, 0.05);
+        origin_pass(on, pos_est, false);
     }
     origin_on_ = on;
     origin_valid_ = true;
@@ -423,7 +450,7 @@ void Swerve1Unit::sensor_callback(const std_msgs::msg::Int16MultiArray::SharedPt
 
 // 原点センサーの端を通るたびに、数えている位置とのずれをログに出し、原点の端をゆっくり通った時だけ直す
 // (1輪の時と同じ。反対の端はセンサーの幅を出すだけ)
-void Swerve1Unit::origin_pass(bool on) {
+void Swerve1Unit::origin_pass(bool on, double pos_at_edge, bool exact) {
     if (!started_flag() || !homed_ || homing()) {
         return;
     }
@@ -433,26 +460,29 @@ void Swerve1Unit::origin_pass(bool on) {
     }
     const bool plus = wheel_radps > 0.0;
     const double per_turn = 2.0 * M_PI * p_.steer_gear;
-    // 位置の帰還は20msごとなので、最後に届いてからの分を速さで足して、端を通った時の位置にする
-    const double pos_now = steer_pos() + steer_.velocity() * std::clamp(steer_.state_age(), 0.0, 0.05);
-    const double from_origin = pos_now - steer_origin_pos_;
+    const double from_origin = pos_at_edge - steer_origin_pos_;
     const double turns = std::round(from_origin / per_turn);
     const double deg_per_motor = steer_sign_ / p_.steer_gear * 180.0 / M_PI;
     const double speed_dps = wheel_radps * 180.0 / M_PI;
     if (on == plus) {
         const double err_motor = std::remainder(from_origin, per_turn);
         const double err_deg = err_motor * deg_per_motor;
-        // 原点合わせの時も homing_slow_radps で回って遅れて気づいているので、速さの差 × 遅れ だけを引く
+        // 見積もった位置の時だけ、遅れの分を引く。原点合わせの時も homing_slow_radps で回って遅れて
+        // 気づいているので、速さの差 × 遅れ だけを引く。ESP32 が記録した位置には遅れが無い
         const double delay_motor =
-            (steer_.velocity() - steer_sign_ * p_.homing_slow_radps * p_.steer_gear) * p_.origin_delay_sec;
+            exact ? 0.0
+                  : (steer_.velocity() - steer_sign_ * p_.homing_slow_radps * p_.steer_gear) * p_.origin_delay_sec;
         const double delta_motor = err_motor - delay_motor;
         const double delta_deg = delta_motor * deg_per_motor;
-        const bool slow = std::abs(wheel_radps) <= p_.origin_correct_max_radps;
+        // ESP32 が記録した位置なら、速く通った時も直してよい(上限は origin_edge_correct_max_radps)
+        const bool slow =
+            std::abs(wheel_radps) <= (exact ? p_.origin_edge_correct_max_radps : p_.origin_correct_max_radps);
         const bool small = std::abs(delta_deg) <= p_.origin_correct_max_deg;
         RCLCPP_INFO(node_.get_logger(), "[原点の通過] %s %s(%s向き・原点の端) %+.0f周目 ずれ%+6.2f°(遅れを引いて%+6.2f°) "
-                                        "速さ%+6.0f°/s(遅れだとすると%+5.0fms) 内部の位置%+.1frad%s",
+                                        "速さ%+6.0f°/s(遅れだとすると%+5.0fms) 内部の位置%+.1frad %s%s",
                     name().c_str(), on ? "OFF→ON" : "ON→OFF", plus ? "+" : "−", turns, err_deg, delta_deg, speed_dps,
-                    err_deg / speed_dps * 1000.0, steer_.internal_pos(), !slow ? "(速いので直さない)" : "");
+                    err_deg / speed_dps * 1000.0, steer_.internal_pos(), exact ? "[ESP32の記録]" : "[見積もり]",
+                    !slow ? "(速いので直さない)" : "");
         if (slow && small) {
             steer_origin_pos_ += delta_motor;
             steer_zero_ += delta_motor;
@@ -467,12 +497,13 @@ void Swerve1Unit::origin_pass(bool on) {
         if (width_deg < 0.0) {
             width_deg += 360.0;
         }
-        RCLCPP_INFO(node_.get_logger(), "[原点の通過] %s %s(%s向き・反対の端) 原点からの幅%6.2f° 速さ%+6.0f°/s",
-                    name().c_str(), on ? "OFF→ON" : "ON→OFF", plus ? "+" : "−", width_deg, speed_dps);
+        RCLCPP_INFO(node_.get_logger(), "[原点の通過] %s %s(%s向き・反対の端) 原点からの幅%6.2f° 速さ%+6.0f°/s %s",
+                    name().c_str(), on ? "OFF→ON" : "ON→OFF", plus ? "+" : "−", width_deg, speed_dps,
+                    exact ? "[ESP32の記録]" : "[見積もり]");
     }
 }
 
-void Swerve1Unit::homing_done(double edge_motor_pos) {
+void Swerve1Unit::homing_done(double edge_motor_pos, bool exact) {
     // 見つけた所の車輪の向きが origin_offset になるように、スティックの「上」を決め直す
     steer_zero_ = edge_motor_pos - steer_sign_ * p_.steer_gear * origin_offset_rad_;
     steer_origin_pos_ = edge_motor_pos;
@@ -480,8 +511,10 @@ void Swerve1Unit::homing_done(double edge_motor_pos) {
     steer_reverse_ = false;
     homing_ = Homing::kIdle;
     homed_ = true;
-    RCLCPP_INFO(node_.get_logger(), "%s 原点合わせができました(センサーの位置 モータ%+.3frad = 車輪%+.1f°)",
-                name().c_str(), edge_motor_pos, origin_offset_rad_ * 180.0 / M_PI);
+    RCLCPP_INFO(node_.get_logger(), "%s 原点合わせができました(センサーの位置 モータ%+.3frad = 車輪%+.1f°、%s。今の位置との差 %+.2f°)",
+                name().c_str(), edge_motor_pos, origin_offset_rad_ * 180.0 / M_PI,
+                exact ? "ESP32が記録した端の位置" : "気づいた時の位置",
+                (steer_pos() - edge_motor_pos) * steer_sign_ / p_.steer_gear * 180.0 / M_PI);
 }
 
 // 操舵に指令を出す(目標 steer_target_ へ向かう P 制御)。ff_radps = 足す速度(原点合わせで一定の速さで回す時)

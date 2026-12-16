@@ -199,6 +199,9 @@ private:
         p_.drive_enable_warn_sec = dp("drive_enable_warn_sec", 1.5);
 
         p_.origin_slot = static_cast<size_t>(declare_parameter<int>("origin_slot", 23));
+        p_.origin_edge_pos_slot = static_cast<size_t>(declare_parameter<int>("origin_edge_pos_slot", 21));
+        p_.origin_edge_seq_slot = static_cast<size_t>(declare_parameter<int>("origin_edge_seq_slot", 22));
+        p_.origin_edge_correct_max_radps = dp("origin_edge_correct_max_radps", 3.0);
         p_.origin_empty = declare_parameter<int>("origin_empty", 1);
         p_.origin_detected = declare_parameter<int>("origin_detected", 2);
         p_.origin_timeout_sec = dp("origin_timeout_sec", 0.5);
@@ -240,6 +243,11 @@ private:
         require(p_.pos_jump_rad > 0.0 && p_.pos_jump_rad < p_.pos_wrap_rad, "pos_jump_rad は 0〜pos_wrap_rad");
         require(p_.joy_timeout_sec > 0.0, "joy_timeout_sec は正の値");
         require(p_.origin_slot < 24, "origin_slot は 0〜23");
+        require(p_.origin_edge_pos_slot < 24 && p_.origin_edge_seq_slot < 24 &&
+                    p_.origin_edge_pos_slot != p_.origin_edge_seq_slot && p_.origin_edge_pos_slot != p_.origin_slot &&
+                    p_.origin_edge_seq_slot != p_.origin_slot,
+                "origin_edge_pos_slot・origin_edge_seq_slot は 0〜23 で、origin_slot と別の番号");
+        require(p_.origin_edge_correct_max_radps >= 0.0, "origin_edge_correct_max_radps は 0 以上");
         for (int i = 0; i < kWheelCount; ++i) {
             require(std::abs(p_.steer_signs[i]) == 1.0 && std::abs(p_.drive_signs[i]) == 1.0,
                     "steer_signs・drive_signs は 1.0 か -1.0");

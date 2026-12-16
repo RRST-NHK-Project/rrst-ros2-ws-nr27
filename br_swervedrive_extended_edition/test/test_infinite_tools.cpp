@@ -119,6 +119,29 @@ TEST(InfiniteTools, LimitForCoupling) {
     EXPECT_DOUBLE_EQ(limit_for_coupling(10.0, 0.0, 40.0), 10.0);
 }
 
+// ESP32 の「端の番号」の読み方
+TEST(InfiniteTools, DecodeEdgeSeq) {
+    EXPECT_FALSE(decode_edge_seq(0).valid); // まだ端が無い
+    auto e = decode_edge_seq(5 | 0x4000);   // 5回目、原点に入った
+    EXPECT_TRUE(e.valid);
+    EXPECT_EQ(e.count, 5);
+    EXPECT_TRUE(e.on);
+    e = decode_edge_seq(16383); // 一番大きい回数、原点から抜けた
+    EXPECT_TRUE(e.valid);
+    EXPECT_EQ(e.count, 16383);
+    EXPECT_FALSE(e.on);
+}
+
+// ±12.5 rad の位置を、つなぎ合わせた位置の上に置き直す(折り返しをまたいでも一番近い所)
+TEST(InfiniteTools, UnwrapNear) {
+    // 今 つなぎ合わせて 100.0、帰還は +12.0。端は少し前の +11.9 → 99.9
+    EXPECT_NEAR(unwrap_near(100.0, 12.0, 11.9, 12.5), 99.9, 1e-9);
+    // 今 帰還は −12.4(折り返した直後)。端は折り返す前の +12.4 → 0.2 rad 前
+    EXPECT_NEAR(unwrap_near(100.0, -12.4, 12.4, 12.5), 99.8, 1e-9);
+    // 逆向き: 今 +12.4、端は折り返した先の −12.4 → 0.2 rad 先
+    EXPECT_NEAR(unwrap_near(-50.0, 12.4, -12.4, 12.5), -49.8, 1e-9);
+}
+
 // 加速度の制限: 前進から後退へは必ず 0 を通る
 TEST(InfiniteTools, RampPassesZero) {
     double v = 10.0;
