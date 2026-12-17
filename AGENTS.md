@@ -11,6 +11,7 @@ Ubuntu 24.04 + ROS 2 Jazzy が前提。colcon はリポジトリのルートで�
 |---|---|---|---|---|
 | `tr_dokusute` | TR | silby72 | 独立ステアの足回り。ノードを機能ごとに分ける | `tr_dokusute/README.md` |
 | `br_swervedrive` | BR | Kaho-YAMAMOTO | 独ステ1ユニットを PS4 で動かす試験用の1ノード | `br_swervedrive/README.md` |
+| `br_swervedrive_extended_edition` | BR | Kaho-YAMAMOTO | `br_swervedrive` の4輪版。逆運動学で4輪それぞれに指令を出す（未実験） | `br_swervedrive_extended_edition/README.md` |
 | `nr27_sensors` | TR | silby72 | LiDAR 3機種の launch と config | `nr27_sensors/README.md` |
 | `nr27_localization` | TR | silby72 | AMCL と既知の地図 | `nr27_localization/README.md` |
 | `common` | 共通 | 【要確認】 | rrst-ros2-ws の `common` の写し（ヘッダだけ） | — |

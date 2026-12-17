@@ -78,6 +78,7 @@ colcon test-result --verbose --test-result-base build/<パッケージ名>
 |:---|:---|:---|:---|
 | `tr_dokusute` | TR | 独立ステア足回り制御（運動学・PID・DM2325 操舵・マブチ735 駆動） | [README](tr_dokusute/README.md) |
 | `br_swervedrive` | BR | 独ステ1ユニット（DM2325 操舵 + DM3519 駆動）の試験制御ノード | [README](br_swervedrive/README.md) |
+| `br_swervedrive_extended_edition` | BR | br_swervedriveの４輪拡張版。逆運動学を用いて各ユニットに制御指令を出す（未実験）。 | [README](br_swervedrive_extended_edition/README.md) |
 | `br_ros2can_gateway` | BR | PC–ros2can 仲介ノード・4輪独立ステア逆運動学 | [README](br_ros2can_gateway/README.md) |
 | `nr27_sensors` | TR | LiDAR 3機種（UST-30LX / TG30 / LD19）の launch・設定 | [README](nr27_sensors/README.md) |
 | `nr27_localization` | TR | LiDAR + AMCL による自己位置推定とフィールド地図 | [README](nr27_localization/README.md) |
