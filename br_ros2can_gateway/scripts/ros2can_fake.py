@@ -582,6 +582,12 @@ def main():
         rclpy.spin(node)
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
+    except Exception:
+        # 止める合図（SIGINT）で context が先に閉じると、spin の中で RCLError が出る（待ち合わせを作る所と、
+        # タイマーの中の publish。2026-12-11〜12 の受入検証の片付けで終了コード 1 になった）。context が
+        # 閉じた後の例外は止める合図とみなし、動いている間の例外はそのまま上げる
+        if rclpy.ok():
+            raise
     finally:
         node.destroy_node()
         rclpy.try_shutdown()
