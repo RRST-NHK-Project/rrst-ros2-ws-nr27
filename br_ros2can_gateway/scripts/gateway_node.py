@@ -13,6 +13,7 @@ BR の制御ソフトと ros2can の間に1つだけ置き、換算・暴走監�
   pub  /serial_tx_<dev>      (std_msgs/Int16MultiArray, 24要素: 単一送信元を強制)
   pub  /drive/module_state   (std_msgs/Float64MultiArray, [δ0..δ3[rad], s0..s3[m/s]])
   pub  /hw/status            (std_msgs/String, JSON 状態)
+  pub  /hw/wheel_counts      (std_msgs/Int32MultiArray, 測定輪 [F, L, R] の通算カウント。SW-69。口が決まっているときだけ)
   pub  /mission_fsm/estop    (std_msgs/Empty, 配線の非常停止ボタン押下中 0.5 s 周期再送)
   pub  /mission_fsm/freeze   (std_msgs/Bool, フリーズ受信機変化時に層へ伝達)
   cli  /mission_fsm/start    (std_srvs/Trigger, スタートスイッチ押下時に呼び出し)
@@ -43,7 +44,7 @@ import rclpy
 from rclpy.clock import Clock, ClockType
 from rclpy.node import Node
 from rclpy.signals import SignalHandlerOptions
-from std_msgs.msg import Bool, Empty, Float64MultiArray, Int16MultiArray, String
+from std_msgs.msg import Bool, Empty, Float64MultiArray, Int16MultiArray, Int32MultiArray, String
 from std_srvs.srv import Trigger
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
@@ -77,7 +78,7 @@ class Gateway(Node):
         self.stall = G.StallWatch(m)
         self.ramp = G.StartRamp(m)
         self.drive_sent = None          # 最後の駆動速度目標 [rad/s, 出力軸]。脱力時は None
-        self.hold_pos = None            # 保ち始めたときのステアの位置 [rad]。保っていなければ None
+        self.steer_sent = None          # 最後のステアの位置目標 [rad、モータ側]。脱力時は None
         self.wait_t = None              # 駆動の ESC が有効になるのを待ち始めた時刻。待っていなければ None
         self.wait_warned = False
         self.devs = (m.dev_steer, m.dev_drive)
@@ -125,7 +126,12 @@ class Gateway(Node):
         self.freeze_pub_t = 0.0
         self.freeze_rx = False
         self.lost_logged = False
-        if G.switches(m):
+        # 測定輪（SW-69）：入力用 ESP32 の ENC を通算に展開して出す。計算は tracking_odom.py（スロットに触るのはここだけ＝決定事項58）
+        self.counts = G.Counts()
+        self.counts_pub = None
+        if G.enc_ready(m):
+            self.counts_pub = self.create_publisher(Int32MultiArray, args.wheel_counts, 10)
+        if G.switches(m) or self.counts_pub is not None:
             self.create_subscription(Int16MultiArray, rx_topic(m.dev_inputs), self.on_inputs, 10)
         if self.switch is not None:
             self.start_cli = self.create_client(Trigger, args.start_srv)
@@ -189,6 +195,9 @@ class Gateway(Node):
         """入力用 ESP32 の 24 スロットを受信する."""
         if len(msg.data) == G.N_SLOTS:
             self.in_rx, self.in_rx_t = list(msg.data), time.monotonic()
+            if self.counts_pub is not None:
+                total = self.counts.step(G.enc_raw(self.m, self.in_rx))
+                self.counts_pub.publish(Int32MultiArray(data=[int(v) for v in total]))
 
     def estop_button(self):
         """配線の非常停止ボタンが押下中と確定しているか返す（SW-71）."""
@@ -400,25 +409,23 @@ class Gateway(Node):
             frames, flags = G.encode_run(
                 m, self.cmd[:m.n], speeds, self.totals, self.zeros, steer_vel)
         elif mode == 'hold':
-            # 保ち始めの位置に決める。毎周期いまの読みに書き直すと、読みの遅れの分だけ前の位置へ戻す指令を
-            # 出し続け、回っている途中で止めたステアが往復し続ける（2026-12-03、受入検証の相 Z1 で
-            # 打ち消しも一緒に往復し、暴走と誤って判定して脱力した）
-            if self.hold_pos is None:
-                self.hold_pos = list(self.totals)
-            frames = G.encode_hold(m, self.hold_pos, steer_vel)
+            # 最後に出した目標を保つ（脱力から保ち始めたときは、そのときの位置）。回っている途中なら回り切って止まる。
+            # 毎周期いまの読みに書き直すと、読みの遅れの分だけ戻す指令を出し続けて往復する（2026-12-03、受入検証の
+            # 相 Z1 で打ち消しも往復し、暴走と誤って脱力した）。保ち始めの読みに決めると、減速する分だけ行き過ぎて
+            # 戻る（実測に近い台形の模擬で 44°、2026-12-05）
+            frames = G.encode_hold(m, self.steer_sent or self.totals, steer_vel)
         else:
             frames = G.encode_relax(m)
-        if mode != 'hold':
-            self.hold_pos = None
         self.note_drive_wait(now, waiting, dec['drive'])
 
         if mode == 'relax':
-            self.drive_sent = None
+            self.drive_sent = self.steer_sent = None
             self.watch.reset()
             self.stall.reset()
             self.ramp.reset()
         else:
             self.drive_sent = G.drive_targets(m, frames)
+            self.steer_sent = G.steer_targets(m, frames)
         self.publish_frames(frames)
 
         if all(t is not None for t in self.totals) and all(dec['drive']):
@@ -518,6 +525,7 @@ def main():
     ap.add_argument('--cmd', default='/drive/module_cmd')
     ap.add_argument('--state', default='/drive/module_state')
     ap.add_argument('--status', default='/hw/status')
+    ap.add_argument('--wheel-counts', default='/hw/wheel_counts', help='測定輪の通算カウントを出すトピック')
     ap.add_argument('--estop', default='/mission_fsm/estop')
     ap.add_argument('--freeze', default='/mission_fsm/freeze')
     args = ap.parse_args(rclpy.utilities.remove_ros_args(sys.argv)[1:])

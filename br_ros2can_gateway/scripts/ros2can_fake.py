@@ -19,6 +19,10 @@ ros2can ファーム（damiao.cpp / can_host プロファイル）の仕様か�
 
 時計は `/odom` のシム時刻から進め、帰還フレームは実時間 `--rx-rate` Hz で配信する。
 
+測定輪（SW-69）：`/odom` の姿勢の差から、tracking_odom.yaml の配置で各輪が転がった分をカウントにし、
+割り当て表の inputs.enc の ENC に int16 で折り返して入れる（gateway_map・tracking.py を使わず、ここで独立に計算する）。
+滑りは入れていない（シムの機体の動きをそのまま読む）。
+
 駆動の軸は操舵の回転軸の中を通っているので、操舵だけ回しても車輪が転がる（2026-12-02 に模擬へ足した）。
   車輪の速さ = 向き × (駆動の速さ − coupling × top_gear × ステア軸の速さ) ÷ (top_gear × bevel_gear) × 半径
 """
@@ -51,6 +55,8 @@ POS_LSB, VEL_LSB, TORQUE_LSB, INTERNAL_LSB = 0.001, 0.01, 0.001, 0.1
 INT16_MIN, INT16_MAX = -32768, 32767
 DEFAULT_HW = os.path.normpath(
     os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', 'config', 'gateway_map.yaml'))
+DEFAULT_TRACK = os.path.normpath(os.path.join(
+    os.path.dirname(os.path.realpath(__file__)), '..', 'config', 'tracking_odom.yaml'))
 
 
 def clamp(x, lo, hi):
@@ -223,13 +229,22 @@ class Hw:
     freeze_sw: tuple = None
     estop_on: int = 0
     freeze_on: int = 1
+    enc: tuple = None       # 測定輪の ENC の口 ((ノード, ENC 番号), ...)。並びは [F, L, R]
+    track: tuple = None     # 測定輪の (x [m], y [m], 転がる向き [rad], カウントの向き) を同じ並びで
+    meters_per_count: float = 0.0
+
+    def enc_ready(self):
+        """測定輪の口が全部決まっていて、配置も読めているか返す."""
+        return (self.enc is not None and all(v is not None for v in self.enc)
+                and self.track is not None and len(self.track) == len(self.enc))
 
     def has_inputs(self):
-        """いずれかの機体スイッチ入力が定義されているか返す."""
-        return any(x is not None for x in (self.start_sw, self.estop_sw, self.freeze_sw))
+        """いずれかの機体スイッチ入力か測定輪が定義されているか返す."""
+        return (any(x is not None for x in (self.start_sw, self.estop_sw, self.freeze_sw))
+                or self.enc_ready())
 
 
-def load_hw(path=None, coupling_scale=1.0):
+def load_hw(path=None, coupling_scale=1.0, track_path=None):
     """
     gateway_map 互換 YAML からハードウェア配線・スイッチ定義を読み込む.
 
@@ -247,6 +262,17 @@ def load_hw(path=None, coupling_scale=1.0):
         return None if v is None else tuple(int(x) for x in v)
 
     rules = d.get('input_rules') or {}
+    enc = d['inputs'].get('enc')
+    if enc is not None:
+        enc = tuple(None if v is None else tuple(int(x) for x in v) for v in enc)
+    track, mpc = None, 0.0
+    if enc is not None:
+        with open(track_path or DEFAULT_TRACK, encoding='utf-8') as f:
+            t = yaml.safe_load(f)
+        track = tuple(
+            (float(w['x']), float(w['y']), math.radians(float(w['dir_deg'])), int(s))
+            for w, s in zip(t['wheels'], t['signs']))
+        mpc = 2.0 * math.pi * float(t['radius']) / float(t['counts_per_rev'])
     return Hw(
         wheel_radius=float(d['wheel_radius']), top_gear=float(d['drive']['top_gear']),
         bevel_gear=float(d['drive']['bevel_gear']),
@@ -258,10 +284,11 @@ def load_hw(path=None, coupling_scale=1.0):
         dev_inputs=int(d['devices']['inputs']), start_sw=sw('start'),
         estop_sw=sw('estop'), freeze_sw=sw('freeze'),
         estop_on=int(rules.get('estop_on', 0)), freeze_on=int(rules.get('freeze_on', 1)),
+        enc=enc, track=track, meters_per_count=mpc,
     )
 
 
-def input_frame(hw, start_pressed, estop=False, freeze=False):
+def input_frame(hw, start_pressed, estop=False, freeze=False, enc_counts=None):
     """入力用 ESP32 の 24 スロット配列を生成する（CAN ホストプロファイル固定並び）."""
     out = [0] * N_SLOTS
 
@@ -273,7 +300,25 @@ def input_frame(hw, start_pressed, estop=False, freeze=False):
     put(hw.start_sw, bool(start_pressed))
     put(hw.estop_sw, hw.estop_on if estop else 1 - hw.estop_on)
     put(hw.freeze_sw, hw.freeze_on if freeze else 1 - hw.freeze_on)
+    if enc_counts is not None and hw.enc_ready():
+        # ノード n の ENC k は SW1〜3 の後ろ（can_host プロファイル）。カウントは int16 で折り返す
+        for (node, k), c in zip(hw.enc, enc_counts):
+            out[(node - 1) * 5 + 3 + (k - 1)] = (int(round(c)) + 32768) % 65536 - 32768
     return out
+
+
+def wheel_travel(track, pose0, pose1):
+    """
+    世界座標の姿勢 pose0 → pose1 の間に、測定輪が転がった距離 [m] を返す（向きは区間の真ん中で回す）.
+
+    転がる向きの速さは cos(dir) (vx − wz y) ＋ sin(dir) (vy ＋ wz x)（R2 の kinematics.hpp と同じ式）。
+    """
+    dth = math.atan2(math.sin(pose1[2] - pose0[2]), math.cos(pose1[2] - pose0[2]))
+    mid = pose0[2] + 0.5 * dth
+    dxw, dyw = pose1[0] - pose0[0], pose1[1] - pose0[1]
+    dx = math.cos(mid) * dxw + math.sin(mid) * dyw
+    dy = -math.sin(mid) * dxw + math.cos(mid) * dyw
+    return [math.cos(a) * (dx - dth * y) + math.sin(a) * (dy + dth * x) for x, y, a, _ in track]
 
 
 def wheel_state(hw, steer_esp, drive_esp, start):
@@ -332,6 +377,8 @@ class Ros2CanFake(Node):
         self.freeze_rx = False
         self.inputs_off = False
         self.in_pub = None
+        self.enc_counts = [0.0] * len(hw.enc) if hw.enc_ready() else None   # 測定輪の通算（小数）
+        self.enc_pose = None        # 前回の /odom の姿勢 (x, y, yaw)
         if hw.has_inputs():
             self.in_pub = self.create_publisher(
                 Int16MultiArray, f'/serial_rx_{hw.dev_inputs}', 10)
@@ -394,6 +441,7 @@ class Ros2CanFake(Node):
         """/odom のシム時刻でモータを1歩進め、順運動学で機体速度を出す."""
         t = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
         self.t = t
+        self.track_wheels(msg)
         if not rclpy.ok():
             return
         if self.prev is None:
@@ -418,6 +466,19 @@ class Ros2CanFake(Node):
         st.data = [float(v) for v in deltas + speeds]
         self.state.publish(st)
 
+    def track_wheels(self, msg):
+        """/odom の姿勢の差を測定輪のカウントに足す（SW-69）."""
+        if self.enc_counts is None:
+            return
+        q = msg.pose.pose.orientation
+        pose = (msg.pose.pose.position.x, msg.pose.pose.position.y,
+                math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z)))
+        if self.enc_pose is not None:
+            travel = wheel_travel(self.hw.track, self.enc_pose, pose)
+            for i, (d, w) in enumerate(zip(travel, self.hw.track)):
+                self.enc_counts[i] += w[3] * d / self.hw.meters_per_count
+        self.enc_pose = pose
+
     def send_rx(self):
         """実時間タイマでモータと入力用 ESP32 の帰還フレームを送る."""
         for d, esp in self.esp.items():
@@ -428,7 +489,7 @@ class Ros2CanFake(Node):
             out = Int16MultiArray()
             out.data = input_frame(
                 self.hw, self.start_hold or time.monotonic() < self.start_until,
-                self.estop_btn, self.freeze_rx)
+                self.estop_btn, self.freeze_rx, self.enc_counts)
             self.in_pub.publish(out)
 
 
@@ -490,9 +551,12 @@ def main():
         '--clock-from', default='/odom',
         help='時刻（シム時間）と拍子を取るトピック（Odometry）')
     ap.add_argument('--out', default='/cmd_vel_plant')
+    ap.add_argument(
+        '--track-yaml', default=None,
+        help='測定輪の配置（既定は config/tracking_odom.yaml）')
     args = ap.parse_args(rclpy.utilities.remove_ros_args(sys.argv)[1:])
 
-    hw = load_hw(args.hw_yaml, args.coupling)
+    hw = load_hw(args.hw_yaml, args.coupling, args.track_yaml)
     S = load_swerve()
     p = S.load(args.params)
     start = (
@@ -518,6 +582,12 @@ def main():
         rclpy.spin(node)
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
+    except Exception:
+        # 止める合図（SIGINT）で context が先に閉じると、spin の中で RCLError が出る（待ち合わせを作る所と、
+        # タイマーの中の publish。2026-12-11〜12 の受入検証の片付けで終了コード 1 になった）。context が
+        # 閉じた後の例外は止める合図とみなし、動いている間の例外はそのまま上げる
+        if rclpy.ok():
+            raise
     finally:
         node.destroy_node()
         rclpy.try_shutdown()

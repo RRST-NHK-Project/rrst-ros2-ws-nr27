@@ -58,6 +58,9 @@ SWITCH_KEYS = ('start', 'estop', 'freeze')  # スイッチ入力の口（[ノー
 # CAN ノード（1〜4、CAN_ID 101〜104）ごとに5スロットで頭から SW1・SW2・SW3・ENC1・ENC2。
 # SW は押すと 1（INPUT_PULLUP で !digitalRead）。ノード数・スロット数を変えたらここも直す
 CAN_HOST_NODES, CAN_HOST_PER_NODE, CAN_HOST_SW = 4, 5, 3
+CAN_HOST_ENC = 2            # ノードごとの ENC の数（SW の後ろに ENC1・ENC2）
+N_TRACK = 3                 # 測定輪の数（SW-69。並びは tracking_odom.yaml の wheels と同じ [F, L, R]）
+COUNT_WRAP = 65536          # ENC のカウントは int16 で折り返す
 START_DEBOUNCE = 0.05   # スイッチの読みがこの時間続いたら押下・解放と確定 [s]（仮）
 INPUT_LOST = ('ignore', 'hold', 'relax')  # 入力帰還の途絶時：無視・速度 0 保持・脱力
 
@@ -232,6 +235,24 @@ def load(path=None, **override):
         if slot in slots:
             raise ValueError(f'{path}: inputs.{name} と inputs.{slots[slot]} が同じ口')
         slots[slot] = name
+    enc = m.inputs.get('enc')
+    if enc is not None:
+        if not isinstance(enc, (list, tuple)) or len(enc) != N_TRACK:
+            raise ValueError(
+                f'{path}: inputs.enc は測定輪 {N_TRACK} 個ぶんの列（[F, L, R]、未定の輪は null）（{enc}）')
+        for i, v in enumerate(enc):
+            if v is None:
+                continue
+            if (not isinstance(v, (list, tuple)) or len(v) != 2
+                    or not all(isinstance(x, int) for x in v)
+                    or not 1 <= v[0] <= CAN_HOST_NODES or not 1 <= v[1] <= CAN_HOST_ENC):
+                raise ValueError(
+                    f'{path}: inputs.enc[{i}] は null か '
+                    f'[ノード 1〜{CAN_HOST_NODES}, ENC 1〜{CAN_HOST_ENC}]（{v}）')
+            slot = enc_slot(m, i)
+            if slot in slots:
+                raise ValueError(f'{path}: inputs.enc[{i}] と inputs.{slots[slot]} が同じ口')
+            slots[slot] = f'enc[{i}]'
     if len(m.steer) != len(m.drive) or len(m.steer) < 2:
         raise ValueError(f'{path}: ステアと駆動は同じ台数で、2モジュール以上要る')
     if m.drive_vel_max / VEL_LSB > INT16_MAX or m.steer_vel_limit / VEL_LSB > INT16_MAX:
@@ -272,6 +293,58 @@ def switch_pressed(m, frame, name):
 def switches(m):
     """割り当て表で口が決まっているスイッチ名の列を SWITCH_KEYS 順で返す."""
     return [name for name in SWITCH_KEYS if switch_slot(m, name) is not None]
+
+
+def enc_slot(m, i):
+    """測定輪 i（0 から、[F, L, R]）のカウントが入力用 ESP32 の帰還の何番目に入るか返す（未定なら None）."""
+    enc = m.inputs.get('enc') or ()
+    v = enc[i] if 0 <= i < len(enc) else None
+    if v is None:
+        return None
+    node, k = v
+    return (node - 1) * CAN_HOST_PER_NODE + CAN_HOST_SW + (k - 1)
+
+
+def enc_ready(m):
+    """測定輪 N_TRACK 個の口が全部決まっているか返す（1つでも未定ならオドメトリは出さない）."""
+    return all(enc_slot(m, i) is not None for i in range(N_TRACK))
+
+
+def enc_raw(m, frame):
+    """入力用 ESP32 の帰還（24個）から測定輪のカウントの生の値（int16）を返す（読めなければ None）."""
+    if not enc_ready(m) or frame is None or len(frame) != N_SLOTS:
+        return None
+    return [int(frame[enc_slot(m, i)]) for i in range(N_TRACK)]
+
+
+def unwrap_count(total, prev_raw, raw):
+    """
+    int16 で折り返すカウント raw を、前回の生の値 prev_raw との差で展開して通算 total に足す.
+
+    1回の帰還の間に半周（32768 カウント）以上動かない前提（R2 の値で約 5 m。200 Hz なら 1000 m/s 相当）。
+    """
+    half = COUNT_WRAP // 2
+    return total + (int(raw) - int(prev_raw) + half) % COUNT_WRAP - half
+
+
+class Counts:
+    """測定輪のカウントを通算に展開する（入力用 ESP32 の帰還ごとに step を呼ぶ）."""
+
+    def __init__(self):
+        """最初の帰還を基準にする（通算は最初の生の値から始まる）."""
+        self.total = None
+        self.prev = None
+
+    def step(self, raw):
+        """生の値 raw（N_TRACK 個）で通算を更新して返す（raw が None なら前の通算のまま）."""
+        if raw is None:
+            return self.total
+        if self.total is None:
+            self.total = list(raw)
+        else:
+            self.total = [unwrap_count(t, p, r) for t, p, r in zip(self.total, self.prev, raw)]
+        self.prev = list(raw)
+        return self.total
 
 
 def estop_held(m, frame):
@@ -467,7 +540,7 @@ def encode_hold(m, steer_pos, steer_vel=None):
     """
     フリーズ指令を作る：駆動は速度 0、ステアは steer_pos を保持する（dev_ws の決定事項60）.
 
-    steer_pos は保ち始めたときの位置を渡し続ける（毎周期いまの読みに替えると、読みの遅れの分だけ往復し続ける）。
+    steer_pos は保つ間ずっと同じ値を渡す（毎周期いまの読みに替えると、読みの遅れの分だけ往復し続ける）。
     止まりかけのステアの分で車輪が転がらないよう、駆動には打ち消しだけを送る（steer_vel は encode_run と同じ）。
     """
     out = _blank(m)
@@ -496,6 +569,12 @@ def drive_targets(m, frames):
     """送信フレームから駆動の速度目標（打ち消し込み） [rad/s, 出力軸] をモジュール番号順で取り出す."""
     fr = frames[m.dev_drive]
     return [fr[mot.index * PER_MOTOR + 1] * VEL_LSB for mot in m.drive]
+
+
+def steer_targets(m, frames):
+    """送信フレームからステアの位置目標 [rad、モータ側] をモジュール番号順で取り出す."""
+    fr = frames[m.dev_steer]
+    return [fr[mot.index * PER_MOTOR + 1] * POS_LSB for mot in m.steer]
 
 
 # ── 帰還：スロット → 物理量 ────────────────────────────────────────
@@ -743,6 +822,10 @@ def describe(m):
                       else f'N{m.inputs[name][0]} SW{m.inputs[name][1]}'
                            f' → スロット {switch_slot(m, name)}')
         for name in SWITCH_KEYS))
+    enc = m.inputs.get('enc') or [None] * N_TRACK
+    lines.append('測定輪（[F, L, R]）：' + '、'.join(
+        '未定' if v is None else f'N{v[0]} ENC{v[1]} → スロット {enc_slot(m, i)}'
+        for i, v in enumerate(enc)))
     lines.append(
         f'入力の読み方：非常停止のボタンは {m.estop_on} '
         f'で押している・フリーズの受信機は {m.freeze_on} で止めろ・ばたつき '

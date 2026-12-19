@@ -66,6 +66,7 @@ class SwerveDrive(Node):
         self.state = None                     # /drive/module_state のステア角 [rad]
         self.state_t = None
         self.last = [0.0] * p.n               # 最後に出したステア角目標 [rad]
+        self.hold = None                      # 止まっている車輪の保つ角（帰還が来てから作る）
         self.stale = False
 
         self.pub = self.create_publisher(Float64MultiArray, args.out, 10)
@@ -104,7 +105,17 @@ class SwerveDrive(Node):
         self.stale = late
 
         fresh = self.state_t is not None and now - self.state_t <= self.args.state_timeout
-        delta_now = self.state if fresh else self.last
+        if fresh:
+            # 止まっている車輪は、最後に出した目標を保つ。遅れて届く読みを毎周期そのまま目標にすると、
+            # 着いて止まっている間じゅうステアが往復した（2026-12-05、仲介ノードが暴走と誤って脱力）
+            if self.hold is None:
+                self.hold = self.S.SteerHold(self.state)
+            moving = [math.hypot(*v) >= self.p.wheel_stop
+                      for v in self.S.module_velocities(*cmd, self.p)]
+            delta_now = self.hold.step(now, moving, self.state, self.last)
+        else:
+            self.hold = None                  # 帰還が戻ったら、そのときの読みから決め直す
+            delta_now = self.last
         deltas, speeds = module_command(self.S, self.p, cmd, delta_now)
         self.last = deltas
 
@@ -142,6 +153,12 @@ def main():
         rclpy.spin(node)
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
+    except Exception:
+        # 止める合図（SIGINT）で context が先に閉じると、spin の中で RCLError が出る（待ち合わせを作る所と、
+        # タイマーの中の publish。2026-12-11〜12 の受入検証の片付けで終了コード 1 になった）。context が
+        # 閉じた後の例外は止める合図とみなし、動いている間の例外はそのまま上げる
+        if rclpy.ok():
+            raise
     finally:
         node.destroy_node()
         rclpy.try_shutdown()

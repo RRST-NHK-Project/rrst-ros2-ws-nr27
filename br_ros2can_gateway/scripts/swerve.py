@@ -30,6 +30,10 @@ N_ACCEL = 3        # 入力の「点」の部分 [ax, ay, α]
 # 範囲つきのステアで、対角の2輪を先に振り直す決まり（`ik_targets`。2026-11-19）。端までの余裕のしきい値は
 # swerve.yaml の steer_early_room・steer_early_room_drift
 OM_DRIFT = 0.2                       # これより遅い回転は、流れる向きが分からないとみなす [rad/s]
+# 止まっている車輪の保つ角（`SteerHold`）を、いまの読みに決め直す条件：保つ角から外れたまま、動かない
+HOLD_OFF = math.radians(3.0)         # これより外れている [rad]
+HOLD_STILL = math.radians(1.0)       # 読みの変わりがこれ以内なら、動いていない [rad]
+HOLD_WAIT = 0.5                      # それが続く時間 [s]
 
 
 def backend(mod):
@@ -213,6 +217,7 @@ def ik_targets(vbx, vby, om, delta_now, p):
     - 90° 超の差は 180° 反転＋負速度で最短化（`steer_range` 外は除外）
     - `steer_early_speed` 以上では対角2輪を先行振替する
     - `wheel_stop` 未満の停止時は現在ステア角を維持し速度 0 を出す
+      （遅れて届く読みを渡すと往復するので、ノードは `SteerHold` を通した角を渡す）
     """
     out = []
     vels = module_velocities(vbx, vby, om, p)
@@ -242,6 +247,49 @@ def ik_command(vbx, vby, om, delta_now, p):
     """
     return [(t, s * math.cos(float(wrap(t - float(d)))), f)
             for (t, s, f), d in zip(ik_targets(vbx, vby, om, delta_now, p), delta_now)]
+
+
+class SteerHold:
+    """
+    止まっている車輪のステア角を、最後に出した目標に決めて保つ純状態機械（2026-12-05）.
+
+    `ik_targets` は、止まっている車輪の目標に渡された角をそのまま返す。遅れて届く読みを毎周期渡すと、
+    回っている途中で止めたステアが2つの角の間を往復し続ける（模擬で約 9°）。操舵の打ち消しも
+    一緒に往復し、仲介ノードが暴走と誤って脱力した。
+    止めた瞬間の読みに決める形にしないのは、ステアが減速する分だけ行き過ぎて戻るため
+    （90° に 0.54 s の模擬で 18〜38°）。最後の目標なら、回り切ってそのまま止まる。
+
+    読みが保つ角から `HOLD_OFF` 以上外れたまま `HOLD_WAIT` の間動かなければ、いまの読みに決め直す
+    （脱力の間にステアが回されたとき、次に動かした瞬間に古い角へ戻さないため）。
+    """
+
+    def __init__(self, delta_now):
+        """帰還が来たとき（途切れて戻ったときも）、そのときの読み [rad] から始める."""
+        self.held = [float(d) for d in delta_now]   # 保っている角 [rad]。走っている車輪は None
+        self.seen = list(self.held)                 # 動いたかを比べる読み [rad]
+        self.since = [-math.inf] * len(self.held)   # その読みから動いていない、数え始めの時刻 [s]
+
+    def step(self, now, moving, delta_now, last):
+        """
+        `ik_command` に渡す角 [rad] の列を返す.
+
+        now は時刻 [s]、moving は車輪ごとの走っているか、delta_now は読んだ角、last は最後に出した目標。
+        """
+        out = []
+        for i, (go, d) in enumerate(zip(moving, delta_now)):
+            if abs(float(wrap(d - self.seen[i]))) > HOLD_STILL or go:
+                self.seen[i], self.since[i] = d, now
+            if go:
+                self.held[i] = None
+                out.append(d)
+                continue
+            if self.held[i] is None:
+                self.held[i] = last[i]
+            elif (abs(float(wrap(d - self.held[i]))) > HOLD_OFF
+                    and now - self.since[i] >= HOLD_WAIT):
+                self.held[i] = d
+            out.append(self.held[i])
+        return out
 
 
 def fk(speeds, deltas, p):

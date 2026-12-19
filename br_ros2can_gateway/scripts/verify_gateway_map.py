@@ -382,7 +382,7 @@ def test_steer_range():
         'の中で 2000 通り。範囲なしでは ±32.767 rad（スロットの端）で巻き戻す')
 
 
-@case('止めるフレーム：脱力は全部 0、フリーズは駆動が速度 0・ステアが今の位置')
+@case('止めるフレーム：脱力は全部 0、フリーズは駆動が速度 0・ステアが渡した位置')
 def test_stop_frames():
     """encode_relax と encode_hold の検証."""
     relax = G.encode_relax(M)
@@ -390,6 +390,8 @@ def test_stop_frames():
     assert set(relax) == {M.dev_steer, M.dev_drive}
     pos = [1.0, -2.5, 11.9, 12.4]
     hold = G.encode_hold(M, pos)
+    sent = G.steer_targets(M, hold)                 # 送った目標を渡し直しても、丸めでずれていかない
+    assert G.encode_hold(M, sent) == hold, (sent, pos)
     for i, p in enumerate(pos):
         s, d = hold[M.dev_steer][i * 6:i * 6 + 3], hold[M.dev_drive][i * 6:i * 6 + 2]
         assert s == [G.MODE_POS, round(min(p, M.steer_pos_limit) / 0.001), 3000], s
@@ -616,6 +618,41 @@ def test_inputs():
     note(
         f'口は {sl}。非常停止は 0（押す・断線）で押している、'
         'フリーズは 1 で止めろ（どれも仮）。読みは 0.05 s 続いてから決め、途絶の間は状態を残す')
+
+
+@case('測定輪の口（SW-69）：ノード n の ENC k はスロット (n−1)×5＋3＋(k−1)、int16 の折り返しを通算に展開する、'
+      'ありえない口・2つの輪に同じ口は断る')
+def test_enc():
+    assert G.enc_ready(M), M.inputs['enc']
+    slots = [G.enc_slot(M, i) for i in range(G.N_TRACK)]
+    assert slots == [8, 3, 4], slots          # R2 と同じ挿し方（F は N2 ENC1、L・R は N1 ENC1・ENC2）
+    frame = [0] * G.N_SLOTS
+    frame[8], frame[3], frame[4] = -7, 123, 32767
+    assert G.enc_raw(M, frame) == [-7, 123, 32767]
+    assert G.enc_raw(M, None) is None and G.enc_raw(M, [0] * 5) is None
+    # 折り返し：32767 → -32768 は +1、-32768 → 32767 は -1。行って戻ると通算は元に戻る
+    c = G.Counts()
+    assert c.step([0, 32760, -32760]) == [0, 32760, -32760]
+    assert c.step([5, -32760, 32760]) == [5, 32776, -32776]
+    assert c.step(None) == [5, 32776, -32776]
+    assert c.step([0, 32760, -32760]) == [0, 32760, -32760]
+    # 大きく回し続けても通算は合う（1周期 3000 カウントずつ 100 周期 ＝ 300000）
+    c, raw = G.Counts(), 0
+    c.step([0, 0, 0])
+    for _ in range(100):
+        raw = (raw + 3000 + 32768) % 65536 - 32768
+        total = c.step([raw, -raw, 0])
+    assert total == [300000, -300000, 0], total
+    msgs = [
+        refuses(**yaml_with(**{'inputs.enc': [[1, 1], [1, 2]]})),
+        refuses(**yaml_with(**{'inputs.enc': [[1, 3], [1, 1], [1, 2]]})),
+        refuses(**yaml_with(**{'inputs.enc': [[5, 1], [1, 1], [1, 2]]})),
+        refuses(**yaml_with(**{'inputs.enc': [[1, 1], [1, 1], [1, 2]]})),
+    ]
+    half = G.load(**yaml_with(**{'inputs.enc': [None, [1, 1], [1, 2]]}))
+    assert not G.enc_ready(half) and G.enc_raw(half, frame) is None
+    note(f'F・L・R はスロット {slots}。100 周期で 300000 カウント合う。ありえない口 {len(msgs)} 通りを断り、'
+         '1つでも未定なら出さない')
 
 
 @case('足回りの値（swerve.yaml）と食い違わない')
