@@ -78,7 +78,7 @@ class Gateway(Node):
         self.stall = G.StallWatch(m)
         self.ramp = G.StartRamp(m)
         self.drive_sent = None          # 最後の駆動速度目標 [rad/s, 出力軸]。脱力時は None
-        self.hold_pos = None            # 保ち始めたときのステアの位置 [rad]。保っていなければ None
+        self.steer_sent = None          # 最後のステアの位置目標 [rad、モータ側]。脱力時は None
         self.wait_t = None              # 駆動の ESC が有効になるのを待ち始めた時刻。待っていなければ None
         self.wait_warned = False
         self.devs = (m.dev_steer, m.dev_drive)
@@ -409,25 +409,23 @@ class Gateway(Node):
             frames, flags = G.encode_run(
                 m, self.cmd[:m.n], speeds, self.totals, self.zeros, steer_vel)
         elif mode == 'hold':
-            # 保ち始めの位置に決める。毎周期いまの読みに書き直すと、読みの遅れの分だけ前の位置へ戻す指令を
-            # 出し続け、回っている途中で止めたステアが往復し続ける（2026-12-03、受入検証の相 Z1 で
-            # 打ち消しも一緒に往復し、暴走と誤って判定して脱力した）
-            if self.hold_pos is None:
-                self.hold_pos = list(self.totals)
-            frames = G.encode_hold(m, self.hold_pos, steer_vel)
+            # 最後に出した目標を保つ（脱力から保ち始めたときは、そのときの位置）。回っている途中なら回り切って止まる。
+            # 毎周期いまの読みに書き直すと、読みの遅れの分だけ戻す指令を出し続けて往復する（2026-12-03、受入検証の
+            # 相 Z1 で打ち消しも往復し、暴走と誤って脱力した）。保ち始めの読みに決めると、減速する分だけ行き過ぎて
+            # 戻る（実測に近い台形の模擬で 44°、2026-12-05）
+            frames = G.encode_hold(m, self.steer_sent or self.totals, steer_vel)
         else:
             frames = G.encode_relax(m)
-        if mode != 'hold':
-            self.hold_pos = None
         self.note_drive_wait(now, waiting, dec['drive'])
 
         if mode == 'relax':
-            self.drive_sent = None
+            self.drive_sent = self.steer_sent = None
             self.watch.reset()
             self.stall.reset()
             self.ramp.reset()
         else:
             self.drive_sent = G.drive_targets(m, frames)
+            self.steer_sent = G.steer_targets(m, frames)
         self.publish_frames(frames)
 
         if all(t is not None for t in self.totals) and all(dec['drive']):

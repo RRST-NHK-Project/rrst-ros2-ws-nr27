@@ -128,6 +128,66 @@ def test_hold():
     note(f'指令 0 で {len(now)} 輪とも角を保つ')
 
 
+def hold_bench(use, stop, accel=None, delay=3, rate=8.0, dt=0.02, steps=200):
+    """
+    90° へ回っている途中（stop 周期目）で止め、その後のステア角 [rad] の列を返す.
+
+    読みは delay 周期遅れ。accel [rad/s^2] を渡すと、ステアが台形で動く（None は一定の速さ rate）。
+    """
+    hold, last = S.SteerHold([0.0]), [0.0]
+    d, vel, read, log = 0.0, 0.0, [0.0] * (delay + 1), []
+    for k in range(steps):
+        go, seen = k < stop, read[-1 - delay]
+        if go:
+            hold.step(k * dt, [True], [seen], last)
+            tgt = math.pi / 2
+        else:
+            tgt = hold.step(k * dt, [False], [seen], last)[0] if use else seen
+        last = [tgt]
+        if accel is None:
+            d += float(np.clip(tgt - d, -rate * dt, rate * dt))
+        else:
+            for _ in range(20):
+                want = math.copysign(min(rate, math.sqrt(2 * accel * abs(tgt - d))), tgt - d)
+                vel += float(np.clip(want - vel, -accel * dt / 20, accel * dt / 20))
+                d += vel * dt / 20
+        read.append(d)
+        log.append(d)
+    return log[stop:]
+
+
+@case('回っている途中で止めても、ステアは目標まで回って止まり、戻らない・往復しない（読みが3周期遅れても）')
+def test_hold_delay():
+    bad = hold_bench(False, 5)[-50:]
+    assert max(bad) - min(bad) > math.radians(5.0), (min(bad), max(bad))     # 直す前の形は往復し続ける
+    back = 0.0
+    for accel in (None, 22.3):                      # 22.3 rad/s² は 90° に 0.54 s（モータ側 84 rad/s²）
+        for stop in range(1, 27):
+            log = hold_bench(True, stop, accel)
+            back = max(back, max(np.maximum.accumulate(log) - log))
+            assert abs(log[-1] - math.pi / 2) < math.radians(0.5), (accel, stop, log[-1])
+    assert back < math.radians(0.5), back
+    note(f'いまの読みを毎周期渡すと {deg(max(bad) - min(bad)):.0f}° 往復し続ける。保つ形は 52 通りとも戻りが最大 {deg(back):.2f}°')
+
+
+@case('保つ角は、読みのゆれや回っている途中では変わらない。外れたまま 0.5 s 動かなければ決め直す')
+def test_hold_reseat():
+    still, at = [False, False], [0.1, -2.0]
+    hold = S.SteerHold(at)
+    for k in range(100):                                       # 起動直後は読みから始める（last の 0 へ回さない）
+        shaky = [0.1 + math.radians(2.0) * (-1) ** k, -2.0]
+        assert hold.step(k * 0.02, still, shaky, [0.0, 0.0]) == at
+    for k in range(50):                                        # ゆっくり手で回されている間は待つ
+        assert hold.step(2.0 + k * 0.02, still, [0.1 + 0.02 * k, -2.0], at) == at
+    assert hold.step(3.4, still, [1.08, -2.0], at) == at
+    assert hold.step(3.5, still, [1.08, -2.0], at) == [1.08, -2.0]          # 止まって 0.5 s
+    assert hold.step(3.6, [True, False], [0.7, -2.0], at) == [0.7, -2.0]    # 走っている車輪は読みのまま
+    assert hold.step(3.7, still, [0.8, -2.0], [1.5, -2.0]) == [1.5, -2.0]   # 止まったら最後の目標
+    assert hold.step(4.1, still, [1.5, -2.0], [1.5, -2.0]) == [1.5, -2.0]
+    hold = S.SteerHold([math.pi - 0.01])                       # ±180° をまたいでも、ずれは小さい
+    assert hold.step(9.0, [False], [-math.pi + 0.01], [0.0]) == [math.pi - 0.01]
+
+
 @case('サーボ型（±135°）では、範囲の外へステアを向けない')
 def test_servo_range():
     q = S.load(steer_range=math.radians(135))

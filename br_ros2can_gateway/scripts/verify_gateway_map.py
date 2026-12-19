@@ -382,7 +382,7 @@ def test_steer_range():
         'の中で 2000 通り。範囲なしでは ±32.767 rad（スロットの端）で巻き戻す')
 
 
-@case('止めるフレーム：脱力は全部 0、フリーズは駆動が速度 0・ステアが今の位置')
+@case('止めるフレーム：脱力は全部 0、フリーズは駆動が速度 0・ステアが渡した位置')
 def test_stop_frames():
     """encode_relax と encode_hold の検証."""
     relax = G.encode_relax(M)
@@ -390,6 +390,8 @@ def test_stop_frames():
     assert set(relax) == {M.dev_steer, M.dev_drive}
     pos = [1.0, -2.5, 11.9, 12.4]
     hold = G.encode_hold(M, pos)
+    sent = G.steer_targets(M, hold)                 # 送った目標を渡し直しても、丸めでずれていかない
+    assert G.encode_hold(M, sent) == hold, (sent, pos)
     for i, p in enumerate(pos):
         s, d = hold[M.dev_steer][i * 6:i * 6 + 3], hold[M.dev_drive][i * 6:i * 6 + 2]
         assert s == [G.MODE_POS, round(min(p, M.steer_pos_limit) / 0.001), 3000], s

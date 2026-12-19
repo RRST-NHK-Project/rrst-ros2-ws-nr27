@@ -39,7 +39,7 @@ BR の足回りのモータは、このパッケージがスロットを直に�
 | [`scripts/verify_tracking.py`](scripts/verify_tracking.py) | `tracking.py` 単体試験（8 項目・ROS 不要） |
 | [`scripts/verify_tracking_odom.py`](scripts/verify_tracking_odom.py) | 模擬・仲介ノード・オドメトリの結合試験（6 項目・約 30 秒・Gazebo 不要） |
 | [`scripts/verify_swerve.py`](scripts/verify_swerve.py) | `swerve.py` 単体試験（ROS 不要。CasADi があれば記号の式も確かめる） |
-| [`scripts/verify_gateway_node.py`](scripts/verify_gateway_node.py) | 3 ノード結合＋異常注入試験（28 項目・Gazebo 不要） |
+| [`scripts/verify_gateway_node.py`](scripts/verify_gateway_node.py) | 3 ノード結合＋異常注入試験（29 項目・Gazebo 不要） |
 
 Gazebo を通す試験（H1 フリーズ・H2 途絶/非常停止・H3 スタートスイッチ、25 項目）は、作戦の層とシムが要るので dev_ws の `robocon2027_sim/scripts/verify_gateway_sim.py` にある。
 
@@ -75,7 +75,8 @@ Gazebo を通す試験（H1 フリーズ・H2 途絶/非常停止・H3 スター
 | 脱力ラッチ条件 | 上流途絶・帰還途絶（`0.2 s` 仮）・非常停止・モータ故障(15)・暴走検知（`0.3 s` 継続）・駆動の固まりで脱力し、原因解消後も次回の `~/arm` まで解除しない |
 | 駆動の固まり（`stall:<モジュール>`） | 有効な駆動のトルクが `3.0 N·m` 以上なのに、速さが `0.5 rad/s` 未満（出力軸）のまま `0.5 s` 続いたら脱力（仮。値は `br_swervedrive` と同じ）。ランプの上で落ちれば滑り落ちる。ステアは見ない |
 | 走り始め | 駆動の ESC が4台とも有効（状態 1）になるまで周速 `0` で待ち（実機で約 `0.5 s`）、揃ってから周速の上限を `1.5 m/s²` で上げる。`1.5 s` 待っても揃わなければ警告。`/hw/status` の `drive_wait` |
-| フリーズ動作 | 駆動を速度 `0`、ステアを保ち始めたときの角で保持（`encode_hold`、モータ有効のまま）。解除で復帰。目標を毎周期いまの読みに書き直すと、読みの遅れの分だけステアが往復し続ける（2026-12-03 に直した） |
+| フリーズ動作 | 駆動を速度 `0`、ステアを最後に出した目標で保持（`encode_hold`、モータ有効のまま）。回っている途中なら目標まで回り切って止まる（90° で最長約 0.5 s）。解除で復帰。目標を毎周期いまの読みに書き直すと、読みの遅れの分だけ往復し続ける（2026-12-03 に直した）。保ち始めの読みに決めると、減速する分だけ行き過ぎて戻る（実測に近い台形の模擬で 44°。2026-12-05 に直した） |
+| 止まっている間のステア | `swerve_drive.py` が、最後に出した目標を車輪ごとに保つ（`swerve.SteerHold`）。回っている途中で止まれば、目標まで回り切って止まる。遅れて届く読みを毎周期そのまま目標にすると、着いて止まっている間じゅうステアが約 9° 往復し、打ち消しも往復して、暴走と誤って脱力することがあった（2026-12-05 に直した。シムと模擬まで。実機では確かめていない）。起動したとき・帰還が途切れて戻ったときは、そのときの角から始める。保つ角から 3° より外れたまま 0.5 s 動かなければ、いまの角に決め直す（脱力の間に手で回されたときのため） |
 | 終了時安全処理 | `SIGINT` / `SIGTERM` 時に脱力フレームを 5 回送信してから `rclpy` を終了する |
 | 入力 ESP32 途絶時 | `input_rules.lost: hold`（dev_ws の決定事項67）。帰還が途切れたら速度 0 で保持し、復帰で走行再開 |
 | 実機ガード | `gateway_map.yaml` の `provisional` が空になるまで `--hw real` は起動しない |
@@ -95,7 +96,7 @@ python3 br_ros2can_gateway/scripts/gateway_map.py
 python3 br_ros2can_gateway/scripts/verify_gateway_map.py       # 22 項目・1 秒
 python3 br_ros2can_gateway/scripts/verify_tracking.py          # 8 項目・1 秒
 python3 br_ros2can_gateway/scripts/verify_swerve.py            # 足回りの式
-ros2 run br_ros2can_gateway verify_gateway_node.py                 # 28 項目・約 2 分
+ros2 run br_ros2can_gateway verify_gateway_node.py                 # 29 項目・約 2 分
 ros2 run br_ros2can_gateway verify_tracking_odom.py                # 6 項目・約 30 秒
 
 # Gazebo 統合・実機構成（模擬）試験（dev_ws を同じワークスペースに置いたとき）
