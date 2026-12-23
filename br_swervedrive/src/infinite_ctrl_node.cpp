@@ -36,7 +36,7 @@ infinite_ctrl_node : BRの独立ステアリング(独ステ)1ユニットをPS4
     「今の向きから±90°以内」へだけ回し、超える時は車輪を逆転させる。
 
 ■ 原点合わせ(操舵の原点センサー C-MSX951N-2M-R)
-  センサーの値は ESP32(soki_damiao_201)が serial_rx_201 の23番に入れる(1 = 空、2 = 原点。黒線 = ENC2_A)。
+  センサーの値は ESP32(soki_damiao_201)が serial_rx_201 の19番に入れる(1 = 空、2 = 原点。黒線 = ENC2_A)。
   駆動は脱力のまま、操舵だけを回してセンサーの「OFF→ON」の所を探す:
     1. 始めにONなら、−向きに回してOFFになるまで抜ける
     2. +向きに速く(kHomingFastRadps)回して、ONになる所を探す
@@ -113,7 +113,7 @@ SPDX-License-Identifier: MIT
 // 以下マイコンに合わせて設定
 // RX_DEVICE_ID は原点センサーの値を送ってくるESP32(soki_damiao_201)のシリアルフレームDEVICE_ID
 // (ros2can の config.hpp の DEVICE_ID)。damiao_driver_node の device_id と同じ。
-#define RX_DEVICE_ID 201 // 受信先ESP32のDEVICE_ID(serial_rx_201 の23番に原点センサーの値が入る)
+#define RX_DEVICE_ID 201 // 受信先ESP32のDEVICE_ID(serial_rx_201 の19番に原点センサーの値が入る)
 
 // damiao_driver_node のモータの番号(damiao/motorN/cmd・state のN)
 #define STEER_MOTOR_NUMBER 1 // 操舵 DM2325
@@ -289,7 +289,7 @@ public:
             std::chrono::milliseconds(PUBLISH_RATE_MS),
             std::bind(&SwerveDriveControl::publisher_timer_callback, this));
 
-        // ros2canからSubscribe(原点センサー。ESP32が serial_rx_201 の23番に入れる)
+        // ros2canからSubscribe(原点センサー。ESP32が serial_rx_201 の19番に入れる)
         origin_sub_ = this->create_subscription<std_msgs::msg::Int16MultiArray>(
             "serial_rx_" + std::to_string(RX_DEVICE_ID), 10,
             std::bind(&SwerveDriveControl::sensor_callback, this, std::placeholders::_1));
@@ -390,7 +390,7 @@ private:
     }
 
     // ===================================================================
-    // 原点センサーの値を受け取る(serial_rx_201 の23番。1 = 空、2 = 原点)
+    // 原点センサーの値を受け取る(serial_rx_201 の19番。1 = 空、2 = 原点)
     // ===================================================================
     void sensor_callback(const std_msgs::msg::Int16MultiArray::SharedPtr msg) {
         std::lock_guard<std::recursive_mutex> lock(mutex_);

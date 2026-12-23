@@ -64,7 +64,7 @@ double limit_for_coupling(double drive_target, double coupling, double limit);
 // 加速度の制限: current を target へ step だけ近づける
 double ramp(double current, double target, double step);
 
-// ESP32 が送る「端の番号」(serial_rx_<ID> の22番)を読む。
+// ESP32 が送る「端の番号」(serial_rx_<ID> の18番)を読む。
 //   下14bit = 端の回数(1〜16383 で回る)、bit14 = 1 なら原点に入った(OFF→ON)、0 なら抜けた(ON→OFF)。0 = まだ端が無い
 struct EdgeSeq {
     int count = 0;

@@ -4,7 +4,7 @@ infinite_drive_node : BRの独立ステアリング(独ステ)4輪をPS4で動�
   打ち消し・見張り)は部品 src/infinite_action.cpp(Swerve1Unit)にある。
   br_swervedrive の infinite_ctrl_node(1輪)と同じ制御を、逆運動学で4輪それぞれに使う。
   1輪 = 操舵 DM2325(速度制御 + このノードの中で位置の P 制御。何周でも回れる)+ 駆動 DM-S3519(速度制御)
-  + 原点センサー(その輪の ESP32 の serial_rx_<ID> の23番)。輪1=左前 輪2=右前 輪3=左後 輪4=右後。
+  + 原点センサー(その輪の ESP32 の serial_rx_<ID> の19番)。輪1=左前 輪2=右前 輪3=左後 輪4=右後。
   値はすべて config/infinite.yaml(このノードのパラメータ)。
 
 ■ 使い方(ros2can を先に起動しておく。damiao_ctrl のPS4ノードは起動しない)
@@ -198,9 +198,9 @@ private:
         p_.coupling_hold_sec = dp("coupling_hold_sec", 0.3);
         p_.drive_enable_warn_sec = dp("drive_enable_warn_sec", 1.5);
 
-        p_.origin_slot = static_cast<size_t>(declare_parameter<int>("origin_slot", 23));
-        p_.origin_edge_pos_slot = static_cast<size_t>(declare_parameter<int>("origin_edge_pos_slot", 21));
-        p_.origin_edge_seq_slot = static_cast<size_t>(declare_parameter<int>("origin_edge_seq_slot", 22));
+        p_.origin_slot = static_cast<size_t>(declare_parameter<int>("origin_slot", 19));
+        p_.origin_edge_pos_slot = static_cast<size_t>(declare_parameter<int>("origin_edge_pos_slot", 17));
+        p_.origin_edge_seq_slot = static_cast<size_t>(declare_parameter<int>("origin_edge_seq_slot", 18));
         p_.origin_edge_correct_max_radps = dp("origin_edge_correct_max_radps", 3.0);
         p_.origin_empty = declare_parameter<int>("origin_empty", 1);
         p_.origin_detected = declare_parameter<int>("origin_detected", 2);

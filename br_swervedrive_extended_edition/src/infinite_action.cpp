@@ -102,7 +102,7 @@ void MotorHandle::lock_position() {
 // ---------------------------------------------------------------------
 Swerve1Unit::Swerve1Unit(rclcpp::Node &node, const Params &p, int index, std::recursive_mutex &mutex)
     : node_(node), p_(p), index_(index), mutex_(mutex), steer_(node, p.steer_motor_numbers[index], p), drive_(node, p.drive_motor_numbers[index], p), steer_sign_(p.steer_signs[index]), drive_sign_(p.drive_signs[index]), origin_offset_rad_(p.origin_offset_rad[index]), drive_coupling_(p.drive_coupling[index]) {
-    // ros2canからSubscribe(原点センサー。その輪の ESP32 が serial_rx_<ID> の23番に入れる)
+    // ros2canからSubscribe(原点センサー。その輪の ESP32 が serial_rx_<ID> の19番に入れる)
     origin_sub_ = node.create_subscription<std_msgs::msg::Int16MultiArray>(
         "serial_rx_" + std::to_string(p.device_ids[index]), 10,
         std::bind(&Swerve1Unit::sensor_callback, this, std::placeholders::_1));
@@ -407,14 +407,14 @@ void Swerve1Unit::disable_and_send() {
     send();
 }
 
-// 原点センサーの値を受け取る(serial_rx_<ID> の23番。1 = 空、2 = 原点)
+// 原点センサーの値を受け取る(serial_rx_<ID> の19番。1 = 空、2 = 原点)
 void Swerve1Unit::sensor_callback(const std_msgs::msg::Int16MultiArray::SharedPtr msg) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (msg->data.size() <= p_.origin_slot) {
         return;
     }
     const auto now = Clock::now();
-    // ESP32 が記録した端の瞬間の位置(22番の番号が変わったら、21番の位置を読む)。
+    // ESP32 が記録した端の瞬間の位置(18番の番号が変わったら、17番の位置を読む)。
     // 起動した時にもう入っている番号は、前の端なので使わない
     if (msg->data.size() > std::max(p_.origin_edge_pos_slot, p_.origin_edge_seq_slot)) {
         const int seq_raw = msg->data[p_.origin_edge_seq_slot];

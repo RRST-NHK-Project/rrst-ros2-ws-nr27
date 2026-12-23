@@ -85,9 +85,9 @@ struct Params {
     double coupling_hold_sec = 0.0;
     double drive_enable_warn_sec = 0.0;
     // 原点
-    size_t origin_slot = 23;
-    size_t origin_edge_pos_slot = 21;           // ESP32 が端の瞬間の位置を入れる枠(0.001rad、±12.5rad)
-    size_t origin_edge_seq_slot = 22;           // ESP32 が端の番号を入れる枠(decode_edge_seq)
+    size_t origin_slot = 19;
+    size_t origin_edge_pos_slot = 17;           // ESP32 が端の瞬間の位置を入れる枠(0.001rad、±12.5rad)
+    size_t origin_edge_seq_slot = 18;           // ESP32 が端の番号を入れる枠(decode_edge_seq)
     double origin_edge_correct_max_radps = 0.0; // 端の位置が届く時に、補正してよい速さの上限(車輪の向き)
     int origin_empty = 1;
     int origin_detected = 2;
@@ -260,7 +260,7 @@ public:
     void disable_and_send();
 
 private:
-    // 原点センサーの値を受け取る(serial_rx_<ID> の23番。1 = 空、2 = 原点)
+    // 原点センサーの値を受け取る(serial_rx_<ID> の19番。1 = 空、2 = 原点)
     void sensor_callback(const std_msgs::msg::Int16MultiArray::SharedPtr msg);
 
     // 原点センサーの端を通るたびに、数えている位置とのずれをログに出し、原点の端をゆっくり通った時だけ直す

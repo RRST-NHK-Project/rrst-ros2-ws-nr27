@@ -111,7 +111,7 @@ constexpr double kInternalPosWarnRad = 100.0; // 内部の位置がこれを超�
 constexpr double kHomingMaxTurns = 1.3;       // 原点合わせで車輪を何周まで回して探すか
 
 // 原点合わせ(原点センサー)
-constexpr size_t kOriginSlot = 23;        // 原点センサーの値が入る番号(damiao.cppと同じ)
+constexpr size_t kOriginSlot = 19;        // 原点センサーの値が入る番号(damiao.cppと同じ)
 constexpr int16_t kOriginEmpty = 1;       // 1 = 空
 constexpr int16_t kOriginDetected = 2;    // 2 = 原点(黒線がON)
 constexpr double kOriginTimeoutSec = 0.5; // センサーの値がこれ以上古ければ使わない
