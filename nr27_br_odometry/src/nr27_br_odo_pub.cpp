@@ -76,8 +76,8 @@ private:
     static constexpr double ODOM_WHEEL_CIRC = M_PI * ODOM_WHEEL_DIAMETER;
     static constexpr double ENCODER_RESOLUTION = 1024.0;//適当につけたエンコーダがこの設定とは限らない
     static constexpr double ENC_TO_M = ODOM_WHEEL_CIRC / ENCODER_RESOLUTION;
-    static constexpr double ODOM_LR_DISTANCE = 0.1994;//BR用に仮変更済
-    static constexpr double ODOM_F_OFFSET = 0.3092; // BR用に仮変更済
+    static constexpr double ODOM_LR_DISTANCE = 0.2717*2.0;//BR用に仮変更済
+    static constexpr double ODOM_F_OFFSET = 0.2755; // BR用に仮変更済
 
     static constexpr double ODOM_X_SCALE = 1.0;
     static constexpr double ODOM_Y_SCALE = 1.0;
