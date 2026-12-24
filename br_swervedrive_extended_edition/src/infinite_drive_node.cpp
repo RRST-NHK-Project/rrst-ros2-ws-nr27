@@ -4,7 +4,7 @@ infinite_drive_node : BRの独立ステアリング(独ステ)4輪をPS4で動�
   打ち消し・見張り)は部品 src/infinite_action.cpp(Swerve1Unit)にある。
   br_swervedrive の infinite_ctrl_node(1輪)と同じ制御を、逆運動学で4輪それぞれに使う。
   1輪 = 操舵 DM2325(速度制御 + このノードの中で位置の P 制御。何周でも回れる)+ 駆動 DM-S3519(速度制御)
-  + 原点センサー(その輪の ESP32 の serial_rx_<ID> の19番)。輪1=左前 輪2=右前 輪3=左後 輪4=右後。
+  + 原点センサー(センサーをつないだ ESP32 の serial_rx_<ID> の19番)。輪1=左前 輪2=右前 輪3=左後 輪4=右後。
   値はすべて config/infinite.yaml(このノードのパラメータ)。
 
 ■ 使い方(ros2can を先に起動しておく。damiao_ctrl のPS4ノードは起動しない)
@@ -146,6 +146,7 @@ private:
 
     void load_params() {
         p_.device_ids = declare_array<int>("device_ids");
+        p_.origin_device_ids = declare_array<int>("origin_device_ids");
         p_.steer_motor_numbers = declare_array<int>("steer_motor_numbers");
         p_.drive_motor_numbers = declare_array<int>("drive_motor_numbers");
         p_.steer_signs = declare_array<double>("steer_signs");
@@ -248,6 +249,8 @@ private:
                     p_.origin_edge_seq_slot != p_.origin_slot,
                 "origin_edge_pos_slot・origin_edge_seq_slot は 0〜23 で、origin_slot と別の番号");
         require(p_.origin_edge_correct_max_radps >= 0.0, "origin_edge_correct_max_radps は 0 以上");
+        require(std::is_permutation(p_.device_ids.begin(), p_.device_ids.end(), p_.origin_device_ids.begin()),
+                "origin_device_ids は device_ids と同じ4つの番号(順番だけ変えてよい)");
         for (int i = 0; i < kWheelCount; ++i) {
             require(std::abs(p_.steer_signs[i]) == 1.0 && std::abs(p_.drive_signs[i]) == 1.0,
                     "steer_signs・drive_signs は 1.0 か -1.0");
@@ -342,7 +345,7 @@ private:
             if (!u->origin_ok(now)) {
                 RCLCPP_ERROR(get_logger(), "%sの原点センサーの値が来ていないので、原点合わせを始められません"
                                            "(serial_rx_%d の%zu番。ESP32のファームが原点センサーに対応しているか確認)",
-                             u->name().c_str(), u->device_id(), p_.origin_slot);
+                             u->name().c_str(), u->origin_device_id(), p_.origin_slot);
                 auto_homing_pending_ = false; // R1を押し直すか△でやり直す
                 return;
             }

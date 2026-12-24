@@ -69,9 +69,11 @@ MotorHandle::MotorHandle(rclcpp::Node &node, int number, const Params &p)
                         pos_jump_ = true; // 帰還が抜けた・数え間違い
                     }
                     unwrapped_ += d;
-                    // 速度の読みを足し合わせる(位置の読みと比べて、読みが止まっていないかを見る)
+                    // 動いた量を、位置の読みと速度の読みで別々に足し合わせる(比べて、位置の読みが止まっていないかを見る)。
+                    // 向きを反転しても打ち消し合わないように、向きを付けずに足す
+                    pos_travel_ += std::abs(d);
                     const double dt = std::chrono::duration<double>(t - last_state_time_).count();
-                    vel_integral_ += msg->data[1] * std::clamp(dt, 0.0, 0.1);
+                    vel_travel_ += std::abs(msg->data[1]) * std::clamp(dt, 0.0, 0.1);
                 }
                 last_raw_pos_ = position_;
                 velocity_ = msg->data[1];
@@ -102,9 +104,9 @@ void MotorHandle::lock_position() {
 // ---------------------------------------------------------------------
 Swerve1Unit::Swerve1Unit(rclcpp::Node &node, const Params &p, int index, std::recursive_mutex &mutex)
     : node_(node), p_(p), index_(index), mutex_(mutex), steer_(node, p.steer_motor_numbers[index], p), drive_(node, p.drive_motor_numbers[index], p), steer_sign_(p.steer_signs[index]), drive_sign_(p.drive_signs[index]), origin_offset_rad_(p.origin_offset_rad[index]), drive_coupling_(p.drive_coupling[index]) {
-    // ros2canからSubscribe(原点センサー。その輪の ESP32 が serial_rx_<ID> の19番に入れる)
+    // ros2canからSubscribe(原点センサー。センサーをつないだ ESP32 が serial_rx_<ID> の19番に入れる)
     origin_sub_ = node.create_subscription<std_msgs::msg::Int16MultiArray>(
-        "serial_rx_" + std::to_string(p.device_ids[index]), 10,
+        "serial_rx_" + std::to_string(p.origin_device_ids[index]), 10,
         std::bind(&Swerve1Unit::sensor_callback, this, std::placeholders::_1));
 }
 
@@ -114,8 +116,8 @@ void Swerve1Unit::start(Clock::time_point now) {
     steer_zero_ = steer_pos(); // 起動時の向きを「スティック上」にする
     steer_target_ = steer_zero_;
     stuck_check_time_ = now;
-    stuck_check_pos_ = steer_pos();
-    stuck_check_vi_ = steer_.vel_integral();
+    stuck_check_pos_travel_ = steer_.pos_travel();
+    stuck_check_vel_travel_ = steer_.vel_travel();
 }
 
 // 故障・返事の途絶なら説明を返す(なければ空)。操舵だけの時は駆動を見ない
@@ -136,18 +138,18 @@ std::string Swerve1Unit::steer_watch(Clock::time_point now) {
         return name() + "の操舵の位置を数え間違えました(帰還の抜け・速すぎる回転)。原点が分からなくなりました";
     }
     if (now - stuck_check_time_ >= std::chrono::duration<double>(p_.pos_stuck_check_sec)) {
-        const double dv = steer_.vel_integral() - stuck_check_vi_; // 速度の読みから見た動き
-        const double dp = steer_pos() - stuck_check_pos_;          // 位置の読みの動き
-        if (std::abs(dv) > p_.pos_stuck_min_rad && std::abs(dp) < p_.pos_stuck_ratio * std::abs(dv)) {
+        const double dv = steer_.vel_travel() - stuck_check_vel_travel_; // 速度の読みから見た、動いた量
+        const double dp = steer_.pos_travel() - stuck_check_pos_travel_; // 位置の読みが動いた量
+        if (dv > p_.pos_stuck_min_rad && dp < p_.pos_stuck_ratio * dv) {
             char b[256];
-            std::snprintf(b, sizeof(b), "%sの操舵の位置の読みが、速度の読みと合いません(速度から%+.2frad、位置は%+.2frad)。"
+            std::snprintf(b, sizeof(b), "%sの操舵の位置の読みが、速度の読みと合いません(動いた量: 速度から%.2frad、位置は%.2frad)。"
                                         "ESCの電源を入れ直してください(内部の位置 %+.1frad)",
                           name().c_str(), dv, dp, steer_.internal_pos());
             return b;
         }
         stuck_check_time_ = now;
-        stuck_check_pos_ = steer_pos();
-        stuck_check_vi_ = steer_.vel_integral();
+        stuck_check_pos_travel_ = steer_.pos_travel();
+        stuck_check_vel_travel_ = steer_.vel_travel();
     }
     if (!std::isnan(steer_.internal_pos()) && std::abs(steer_.internal_pos()) > p_.internal_pos_warn_rad) {
         RCLCPP_WARN_THROTTLE(node_.get_logger(), *node_.get_clock(), 10000,
@@ -415,8 +417,9 @@ void Swerve1Unit::sensor_callback(const std_msgs::msg::Int16MultiArray::SharedPt
     }
     const auto now = Clock::now();
     // ESP32 が記録した端の瞬間の位置(18番の番号が変わったら、17番の位置を読む)。
-    // 起動した時にもう入っている番号は、前の端なので使わない
-    if (msg->data.size() > std::max(p_.origin_edge_pos_slot, p_.origin_edge_seq_slot)) {
+    // 起動した時にもう入っている番号は、前の端なので使わない。
+    // センサーが別の輪の ESP32 につながっている時は、その輪のモータの位置なので使わない(下の見積もりを使う)
+    if (origin_on_own_board() && msg->data.size() > std::max(p_.origin_edge_pos_slot, p_.origin_edge_seq_slot)) {
         const int seq_raw = msg->data[p_.origin_edge_seq_slot];
         const EdgeSeq e = decode_edge_seq(seq_raw);
         if (e.valid) {
@@ -438,7 +441,7 @@ void Swerve1Unit::sensor_callback(const std_msgs::msg::Int16MultiArray::SharedPt
     }
     const bool on = (raw == p_.origin_detected);
     if (!edge_supported_ && origin_ok(now) && on != origin_on_) {
-        // 端の位置を送らない(古い)ファーム: 切り替わりに気づいた時の位置から見積もる。
+        // 端の位置を送らない(古い)ファームか、センサーが別の輪の ESP32 にある時: 切り替わりに気づいた時の位置から見積もる。
         // 位置の帰還は20msごとなので、最後に届いてからの分を速さで足して、端を通った時の位置にする
         const double pos_est = steer_pos() + steer_.velocity() * std::clamp(steer_.state_age(), 0.0, 0.05);
         origin_pass(on, pos_est, false);
@@ -477,12 +480,17 @@ void Swerve1Unit::origin_pass(bool on, double pos_at_edge, bool exact) {
         // ESP32 が記録した位置なら、速く通った時も直してよい(上限は origin_edge_correct_max_radps)
         const bool slow =
             std::abs(wheel_radps) <= (exact ? p_.origin_edge_correct_max_radps : p_.origin_correct_max_radps);
+        // センサーが別の輪の ESP32 にある時は、見積もりの遅れでずれるので、ログに出すだけで直さない
+        const bool can_correct = origin_on_own_board();
         const bool small = std::abs(delta_deg) <= p_.origin_correct_max_deg;
         RCLCPP_INFO(node_.get_logger(), "[原点の通過] %s %s(%s向き・原点の端) %+.0f周目 ずれ%+6.2f°(遅れを引いて%+6.2f°) "
                                         "速さ%+6.0f°/s(遅れだとすると%+5.0fms) 内部の位置%+.1frad %s%s",
                     name().c_str(), on ? "OFF→ON" : "ON→OFF", plus ? "+" : "−", turns, err_deg, delta_deg, speed_dps,
                     err_deg / speed_dps * 1000.0, steer_.internal_pos(), exact ? "[ESP32の記録]" : "[見積もり]",
-                    !slow ? "(速いので直さない)" : "");
+                    !can_correct ? "(センサーが別の基板なので直さない)" : (!slow ? "(速いので直さない)" : ""));
+        if (!can_correct) {
+            return;
+        }
         if (slow && small) {
             steer_origin_pos_ += delta_motor;
             steer_zero_ += delta_motor;

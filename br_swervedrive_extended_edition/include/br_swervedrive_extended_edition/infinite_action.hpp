@@ -35,6 +35,7 @@ using Clock = std::chrono::steady_clock;
 struct Params {
     // 4輪の並びと番号
     std::array<int, kWheelCount> device_ids{};
+    std::array<int, kWheelCount> origin_device_ids{}; // 原点センサーをつないだ ESP32(ふつうは device_ids と同じ)
     std::array<int, kWheelCount> steer_motor_numbers{};
     std::array<int, kWheelCount> drive_motor_numbers{};
     std::array<double, kWheelCount> steer_signs{};
@@ -128,7 +129,8 @@ public:
     double position() const { return position_; }            // 位置[rad](±12.5radで一周)
     double position_unwrapped() const { return unwrapped_; } // つなぎ合わせた位置[rad](何周でも)
     bool pos_jump() const { return pos_jump_; }              // 位置の数え間違いがあったか
-    double vel_integral() const { return vel_integral_; }    // 速度の読みを足し合わせたもの[rad]
+    double pos_travel() const { return pos_travel_; }        // 位置の読みが動いた量の合計[rad](行きと戻りを足す)
+    double vel_travel() const { return vel_travel_; }        // 速度の読みから見た、動いた量の合計[rad]
     double internal_pos() const { return internal_pos_; }    // モータ内部の位置[rad](不明ならNaN)
     double velocity() const { return velocity_; }            // 速度[rad/s]
     double torque() const { return torque_; }                // トルク[N・m]
@@ -159,7 +161,8 @@ private:
     bool pos_jump_{false};
     bool locked_{false};
     Clock::time_point ok_since_{};
-    double vel_integral_{0.0};
+    double pos_travel_{0.0};
+    double vel_travel_{0.0};
     Clock::time_point last_state_time_{};
     rclcpp::Publisher<std_msgs::msg::Float32MultiArray>::SharedPtr cmd_pub_;
     rclcpp::Subscription<std_msgs::msg::Float32MultiArray>::SharedPtr state_sub_;
@@ -183,6 +186,10 @@ public:
 
     std::string name() const { return "輪" + std::to_string(index_ + 1); }
     int device_id() const { return p_.device_ids[index_]; }
+    int origin_device_id() const { return p_.origin_device_ids[index_]; }
+    // 原点センサーが、この輪の操舵モータと同じ ESP32 につながっているか。違う時は、ESP32 が記録した
+    // 端の位置は別の輪のモータの位置なので使えない
+    bool origin_on_own_board() const { return origin_device_id() == device_id(); }
 
     // ===================================================================
     // 起動・異常の確認
@@ -321,8 +328,8 @@ private:
     bool steer_reverse_{false};
     double steer_vel_cmd_{0.0};
     Clock::time_point stuck_check_time_{};
-    double stuck_check_pos_{0.0};
-    double stuck_check_vi_{0.0};
+    double stuck_check_pos_travel_{0.0};
+    double stuck_check_vel_travel_{0.0};
     // 駆動
     double drive_cmd_{0.0};
     double drive_out_{0.0};

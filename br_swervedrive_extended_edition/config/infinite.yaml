@@ -13,8 +13,11 @@ infinite_drive:
     # 基板は右前から反時計回りに 右前=201 左前=207 左後=208 右後=209。
     # PC に USB でつなぐのは 201(HOST)だけで、207〜209 は CAN で中継される。
     # 下の3つ(device_ids・steer_motor_numbers・drive_motor_numbers)は、必ずそろえて並べる
-    # ESP32 の DEVICE_ID(serial_rx_<ID> の19番に、その輪の原点センサーの値が入る)
+    # ESP32 の DEVICE_ID
     device_ids: [207, 201, 208, 209]
+    # 原点センサーをつないだ ESP32(serial_rx_<ID> の19番に値が入る)。左後と右後は、互いに相手の基板につないである。
+    # 自分の基板につなぎ直したら、device_ids と同じ順に戻す
+    origin_device_ids: [207, 201, 209, 208]
     # damiao_driver_node のモータの番号(damiao/motorN/cmd・state の N)
     steer_motor_numbers: [3, 1, 5, 7]
     drive_motor_numbers: [4, 2, 6, 8]
