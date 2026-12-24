@@ -20,7 +20,8 @@ infinite_drive_node : BRの独立ステアリング(独ステ)4輪をPS4で動�
                    スティックを倒していない時は、最後に向けた向きのまま進む
   Options        : E-STOP(R1を離して押し直すと再開)
   △             : 4輪とも原点合わせ(R1を押したまま。終わるか失敗するまでスティックは効かない)
-  ※R1を押すたびに、自動で4輪とも原点合わせをしてから動く(失敗したらR1を押し直すとやり直す)
+  ※起動後、最初にR1を押した時に自動で4輪とも原点合わせをする。成功したら、その後はR1を押し直してもしない
+    (やり直したい時は△)。失敗・中断した時は動かず、次にR1を押した時に最初からやり直す
 
 ■ 4輪への広げ方
   スティックから機体の速度(前・左・回転)を作り、逆運動学(br_swervedrive から写した zakinema の
@@ -318,11 +319,10 @@ private:
             homing_requested_ = true; // 押した瞬間だけ。実際に始めるのは publisher_timer_callback()
         }
         triangle_prev_ = TRIANGLE;
-        // R1を離したら、次に押した時に動けるようにする(E-STOPもここで解除)。次に押した時は原点合わせから始める
+        // R1を離したら、次に押した時に動けるようにする(E-STOPもここで解除)
         if (!R1) {
             armed_ = true;
             estop_ = false;
-            auto_homing_pending_ = true;
         }
         if (OPTION) {
             if (!estop_) {
@@ -346,7 +346,8 @@ private:
                 RCLCPP_ERROR(get_logger(), "%sの原点センサーの値が来ていないので、原点合わせを始められません"
                                            "(serial_rx_%d の%zu番。ESP32のファームが原点センサーに対応しているか確認)",
                              u->name().c_str(), u->origin_device_id(), p_.origin_slot);
-                auto_homing_pending_ = false; // R1を押し直すか△でやり直す
+                auto_homing_pending_ = true; // 次にR1を押した時にやり直す
+                armed_ = false;              // R1を押し直すまで動かさない
                 return;
             }
         }
@@ -354,6 +355,7 @@ private:
             u->start_homing(now);
         }
         homing_active_ = true;
+        auto_homing_pending_ = true; // 4輪とも成功するまでは、次にR1を押した時にやり直す(途中の輪だけ原点が変わったまま動かさない)
         RCLCPP_INFO(get_logger(), "4輪とも原点合わせを始めます(R1を押したまま。離すと中断)");
     }
 
@@ -368,8 +370,7 @@ private:
                     v->stop_homing();
                 }
                 homing_active_ = false;
-                auto_homing_pending_ = false; // R1を押し直すまでやり直さない
-                armed_ = false;               // R1を押し直すまで動かさない(何が起きたか人が確かめてから)
+                armed_ = false; // R1を押し直すまで動かさない(何が起きたか人が確かめてから)
                 return;
             }
             if (r != Swerve1Unit::HomingResult::kDone) {
@@ -378,7 +379,7 @@ private:
         }
         if (all_done) {
             homing_active_ = false;
-            auto_homing_pending_ = false;
+            auto_homing_pending_ = false; // この後はR1を押し直してもしない(△でやり直せる)
             last_heading_ = 0.0; // 4輪とも原点の向き(スティックの「上」)から始める
             last_trans_ = 1.0;
             last_rot_ = 0.0;
@@ -475,8 +476,8 @@ private:
                     u->start(now);
                 }
                 started_ = true;
-                auto_homing_pending_ = true; // R1を押すたびに原点合わせから始める
-                RCLCPP_INFO(get_logger(), "準備できました(%s)。R1を押している間だけ動きます。R1を押すたびに4輪とも原点合わせをします",
+                auto_homing_pending_ = true; // 最初にR1を押した時に原点合わせをする
+                RCLCPP_INFO(get_logger(), "準備できました(%s)。R1を押している間だけ動きます。最初にR1を押すと4輪とも原点合わせをします",
                             p_.use_drive ? "駆動も使う" : "操舵だけ。駆動には脱力だけを送る");
                 RCLCPP_INFO(get_logger(), "寸法 L=%.3fm W=%.3fm 回転の最高%.2frad/s%s  駆動の最高 %.2fm/s(モータ%.1frad/s) 加速度%.2fm/s^2  "
                                           "操舵 モータ%.1frad/s",
@@ -548,7 +549,7 @@ private:
                 was_active_ = true;
             }
             if (auto_homing_pending_ && !homing_active_) {
-                homing_requested_ = true; // R1を押した時の原点合わせ
+                homing_requested_ = true; // 最初にR1を押した時と、失敗・中断の後の原点合わせ
             }
             if (homing_requested_) {
                 homing_requested_ = false;
@@ -646,7 +647,7 @@ private:
     // 動き方
     bool was_active_{false};
     bool homing_requested_{false};    // △が押された
-    bool auto_homing_pending_{false}; // R1を押した時の原点合わせがまだ終わっていない
+    bool auto_homing_pending_{false}; // 原点合わせがまだ成功していない(次にR1を押した時に行う)
     bool homing_active_{false};       // 4輪の原点合わせ中
     double last_heading_{0.0};        // 最後に指令した進む向き [rad](前 = 0、右 = +)
     double last_trans_{1.0};          // 最後に指令した進む量(0 = その場で回転だけ)
