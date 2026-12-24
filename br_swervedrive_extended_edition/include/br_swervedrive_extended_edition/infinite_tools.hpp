@@ -36,6 +36,20 @@ using WheelTargets = std::array<WheelTarget, kWheelCount>;
 //   右スティックを右に倒すと、時計回り(上から見て)に回る
 ChassisCmd stick_to_chassis(double heading, double trans, double rot, double max_mps, double max_radps);
 
+// スティックと R2 から、機体の動き方を決める
+//   stick_on・r2_on・rot_on: 左スティック・R2・右スティックが、それぞれ遊びを超えているか
+//   r2: R2 の押し込み(0〜1)、rot: 右スティックの左右(−1〜1、右が +)
+//   ・右スティックだけ: その場で回転(R2 は要らない。離すと止まる)
+//   ・左スティック + R2 + 右スティック: 走りながら回転
+//   ・左スティックだけ: 向きだけ変える。R2 だけ: 最後に左スティックを倒した向きへ走る
+struct Motion {
+    double trans = 1.0; // 進む量(0〜1)。stick_to_chassis に渡す
+    double rot = 0.0;   // 回転の量(−1〜1)。stick_to_chassis に渡す
+    double scale = 0.0; // 逆運動学で出した速さに掛ける割合(0 = 駆動しない)
+    bool steer = false; // 車輪の向きの目標を変えるか
+};
+Motion decide_motion(bool stick_on, bool r2_on, bool rot_on, double r2, double rot);
+
 // 逆運動学: 機体の速度から4輪の向きと速さを出す。中の計算は br_swervedrive から写した zakinema の
 // SwerveDrive_IK(matrix を使う)。wheelbase_m = 前輪と後輪の距離 L、track_m = 左右の車輪の距離 W [m]
 // (L = W = 0 なら4輪とも同じ向き・同じ速さ)。速さが min_speed 未満の輪は valid = false

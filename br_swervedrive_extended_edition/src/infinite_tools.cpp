@@ -21,6 +21,21 @@ ChassisCmd stick_to_chassis(double heading, double trans, double rot, double max
     return c;
 }
 
+Motion decide_motion(bool stick_on, bool r2_on, bool rot_on, double r2, double rot) {
+    Motion m;
+    m.steer = stick_on || r2_on || rot_on;
+    if (rot_on) {
+        // 回転の速さは右スティック、進む速さは R2。向きは2つの合成で決まるので、ここで混ぜておく
+        m.trans = (stick_on && r2_on) ? r2 : 0.0;
+        m.rot = rot;
+        m.scale = 1.0;
+    } else {
+        // 向きだけ先に決められるように、進む量は1のまま、速さは後で掛ける
+        m.scale = r2_on ? r2 : 0.0;
+    }
+    return m;
+}
+
 WheelTargets inverse_kinematics(const ChassisCmd &cmd, double wheelbase_m, double track_m, double min_speed) {
     // zakinema の並び(0=左前 1=右前 2=左後 3=右後)は、このパッケージの輪1〜輪4 と同じ
     const std::array<WheelCmd, 4> ik = SwerveDrive_IK(cmd.vx, cmd.vy, cmd.omega, wheelbase_m, track_m);

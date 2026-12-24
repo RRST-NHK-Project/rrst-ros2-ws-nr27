@@ -38,6 +38,38 @@ TEST(InfiniteTools, StraightIsSameForAnySize) {
     }
 }
 
+// 操作の決まり: 回転は右スティックだけで動き、走る時は R2 が要る
+TEST(InfiniteTools, DecideMotion) {
+    // 右スティックだけ: R2 が無くても、その場で回る。R2 を押していても、左スティックが無ければ進まない
+    for (const bool r2_on : {false, true}) {
+        const auto m = decide_motion(false, r2_on, true, r2_on ? 0.7 : 0.0, -0.5);
+        EXPECT_DOUBLE_EQ(m.trans, 0.0);
+        EXPECT_DOUBLE_EQ(m.rot, -0.5);
+        EXPECT_DOUBLE_EQ(m.scale, 1.0);
+        EXPECT_TRUE(m.steer);
+    }
+    // 走りながら回る: 進む量は R2、回転の量は右スティック
+    const auto both = decide_motion(true, true, true, 0.7, 0.5);
+    EXPECT_DOUBLE_EQ(both.trans, 0.7);
+    EXPECT_DOUBLE_EQ(both.rot, 0.5);
+    EXPECT_DOUBLE_EQ(both.scale, 1.0);
+    // 左スティックだけ: 向きは変えるが、駆動しない
+    const auto stick = decide_motion(true, false, false, 0.0, 0.1);
+    EXPECT_TRUE(stick.steer);
+    EXPECT_DOUBLE_EQ(stick.trans, 1.0);
+    EXPECT_DOUBLE_EQ(stick.rot, 0.0);
+    EXPECT_DOUBLE_EQ(stick.scale, 0.0);
+    // R2 だけ: 回転の後でも、最後に倒した向きへ車輪を戻してから走る
+    const auto r2 = decide_motion(false, true, false, 0.7, 0.0);
+    EXPECT_TRUE(r2.steer);
+    EXPECT_DOUBLE_EQ(r2.rot, 0.0);
+    EXPECT_DOUBLE_EQ(r2.scale, 0.7);
+    // 何も触っていない(右スティックを離した後も): 止まる
+    const auto none = decide_motion(false, false, false, 0.0, 0.1);
+    EXPECT_FALSE(none.steer);
+    EXPECT_DOUBLE_EQ(none.scale, 0.0);
+}
+
 // zakinema の SwerveDrive_IK と同じ値になる(向きの符号だけ逆: zakinema は左が +)
 TEST(InfiniteTools, SameAsZakinema) {
     const ChassisCmd c{0.3, -0.2, 0.7};

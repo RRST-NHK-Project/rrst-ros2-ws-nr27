@@ -15,9 +15,10 @@ infinite_drive_node : BRの独立ステアリング(独ステ)4輪をPS4で動�
 ■ 操作
   R1を押している間だけ動く(離すと8台とも脱力)。起動直後とE-STOPの後は、R1を一度離して押し直す。
   左スティック   : 進む向き(上 = 原点の向き、右 = +90°)
-  右スティック左右: その場での回転(右に倒すと時計回り。rotation_max_radps が 0 の間は効かない)
-  R2             : 速さ(押し込むほど速い。最大 drive_max_mps)。
-                   スティックを倒していない時は、最後に向けた向きのまま進む
+  右スティック左右: 回転(右に倒すと時計回り。倒すほど速い。離すと止まる。R2 は要らない)。
+                   左スティックと R2 も使うと、走りながら回る。rotation_max_radps が 0 の間は効かない
+  R2             : 走る速さ(押し込むほど速い。最大 drive_max_mps)。
+                   左スティックを倒していない時は、最後に倒した向きへ進む
   Options        : E-STOP(R1を離して押し直すと再開)
   △             : 4輪とも原点合わせをして、車輪を正面に向ける(R1を押したまま。終わるか失敗するまでスティックは効かない)
   ※起動後、最初にR1を押した時に自動で4輪とも原点合わせをする。成功したら、その後はR1を押し直してもしない
@@ -411,8 +412,6 @@ private:
         homing_active_ = false;
         auto_homing_pending_ = false; // この後はR1を押し直してもしない(△でやり直せる)
         last_heading_ = 0.0;          // 4輪とも正面(スティックの「上」)から始める
-        last_trans_ = 1.0;
-        last_rot_ = 0.0;
         RCLCPP_INFO(get_logger(), "4輪とも原点合わせができました。車輪は正面を向いています");
     }
 
@@ -421,26 +420,23 @@ private:
     // ===================================================================
     void control_step(Clock::time_point now) {
         const bool stick_on = std::hypot(ls_x_, ls_y_) > p_.stick_deadzone;
-        const bool rot_on = std::abs(rs_x_) > p_.rotation_deadzone;
+        const bool rot_on = p_.use_drive && p_.rotation_max_radps > 0.0 && std::abs(rs_x_) > p_.rotation_deadzone;
         const bool r2_on = p_.use_drive && r2_ > p_.r2_on_threshold;
 
-        // スティックから機体の動き方(向き・進む量・回転の量)を決める。
-        // どちらのスティックも倒していない時は、最後の動き方のまま(1輪の時の「今の向きのまま駆動」と同じ)
-        if (stick_on || rot_on) {
-            last_trans_ = stick_on ? 1.0 : 0.0;
-            if (stick_on) {
-                last_heading_ = std::atan2(ls_x_, ls_y_); // 上=0、右=+90°
-            }
-            last_rot_ = rot_on ? rs_x_ : 0.0;
+        // スティックと R2 から機体の動き方(向き・進む量・回転の量)を決める。
+        // 回転は右スティックだけで動く(離すと止まる)。走る時は R2 が要る
+        if (stick_on) {
+            last_heading_ = std::atan2(ls_x_, ls_y_); // 上=0、右=+90°
         }
+        const Motion m = decide_motion(stick_on, r2_on, rot_on, r2_, rs_x_);
         // 逆運動学: 4輪それぞれの向きと速さ(速さは最高速度を1とした割合で使う)
         const ChassisCmd cmd =
-            stick_to_chassis(last_heading_, last_trans_, last_rot_, p_.drive_max_mps, p_.rotation_max_radps);
+            stick_to_chassis(last_heading_, m.trans, m.rot, p_.drive_max_mps, p_.rotation_max_radps);
         WheelTargets t = inverse_kinematics(cmd, p_.wheelbase_m, p_.track_m); // 中は zakinema の SwerveDrive_IK
         normalize_speeds(t, p_.drive_max_mps);
 
-        // スティックを倒している時だけ、向きの目標を変える(速さが0の輪は今の向きのまま)
-        if (stick_on || rot_on) {
+        // 何か操作している時だけ、向きの目標を変える(速さが0の輪は今の向きのまま)
+        if (m.steer) {
             for (int i = 0; i < kWheelCount; ++i) {
                 if (t[i].valid) {
                     units_[i]->set_heading(t[i].heading);
@@ -453,9 +449,9 @@ private:
             all_aligned = all_aligned && u->aligned();
         }
         std::array<double, kWheelCount> drive_target{};
-        if (r2_on && all_aligned) {
+        if (m.scale > 0.0 && all_aligned) {
             for (int i = 0; i < kWheelCount; ++i) {
-                drive_target[i] = units_[i]->drive_target_for(r2_ * t[i].speed / p_.drive_max_mps);
+                drive_target[i] = units_[i]->drive_target_for(m.scale * t[i].speed / p_.drive_max_mps);
             }
         }
         // 駆動の ESC が有効になるまで(回したい輪が全部有効になるまで)、4輪とも加速を待つ
@@ -681,9 +677,7 @@ private:
     bool homing_facing_{false};       // 原点が決まって、車輪を正面に向けている所
     Clock::time_point facing_started_{};
     Clock::time_point facing_aligned_since_{};
-    double last_heading_{0.0};        // 最後に指令した進む向き [rad](前 = 0、右 = +)
-    double last_trans_{1.0};          // 最後に指令した進む量(0 = その場で回転だけ)
-    double last_rot_{0.0};            // 最後に指令した回転の量
+    double last_heading_{0.0};        // 最後に左スティックを倒した向き [rad](前 = 0、右 = +)
     bool drive_waiting_{false};
     Clock::time_point drive_wait_since_{};
     // ログ
