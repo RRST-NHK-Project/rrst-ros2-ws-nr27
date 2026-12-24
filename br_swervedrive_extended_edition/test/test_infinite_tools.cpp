@@ -156,3 +156,95 @@ TEST(InfiniteTools, RampPassesZero) {
     EXPECT_DOUBLE_EQ(v, -10.0);
     EXPECT_DOUBLE_EQ(ramp(0.0, 0.5, 1.0), 0.5); // 近ければ一度で着く
 }
+
+namespace {
+// S 字で target へ寄せ、加速度・ジャークの上限を毎周期確かめる。着いた時刻 [s] を返す(着かなければ負)
+double run_profile(JerkLimitedSpeed &f, double target, double accel, double jn, double dt, int steps) {
+    double arrived = -1.0;
+    double prev_v = f.v;
+    double prev_a = f.a;
+    const double overshoot_tol = 1e-3;
+    for (int i = 1; i <= steps; ++i) {
+        const double v = f.step(target, accel, jn, dt);
+        const double a = (v - prev_v) / dt;
+        EXPECT_LE(std::abs(a), accel + 1e-9) << "周期 " << i;
+        EXPECT_LE(std::abs(a - prev_a), accel * jn * dt + 1e-9) << "周期 " << i;
+        // 行き過ぎない(上げる時は target を超えない、下げる時は下回らない)
+        EXPECT_LE((v - target) * (prev_v < target ? 1.0 : -1.0), overshoot_tol) << "周期 " << i;
+        if (arrived < 0.0 && v == target) {
+            arrived = i * dt;
+        }
+        prev_v = v;
+        prev_a = a;
+    }
+    return arrived;
+}
+} // namespace
+
+// S 字: 止まった所から 1.25 m/s へ。加速度とジャークの上限を守り、T = Δv/A + 1/J_n(1.033 秒)で着く
+TEST(InfiniteTools, ProfileReachesTargetWithinLimits) {
+    JerkLimitedSpeed f;
+    const double t = run_profile(f, 1.25, 1.5, 5.0, 0.02, 200);
+    EXPECT_NEAR(t, 1.25 / 1.5 + 1.0 / 5.0, 0.04);
+    EXPECT_DOUBLE_EQ(f.v, 1.25);
+    EXPECT_DOUBLE_EQ(f.a, 0.0);
+}
+
+// S 字: 0.5 m/s から止まるのに約 0.53 秒(tr_dokusute/CONTROL_MODEL.md 4.2.1 の例と同じ)。台形なら 0.33 秒
+TEST(InfiniteTools, ProfileStopTimeMatchesTr) {
+    JerkLimitedSpeed f;
+    f.v = 0.5;
+    const double t = run_profile(f, 0.0, 1.5, 5.0, 0.02, 100);
+    EXPECT_NEAR(t, 0.5 / 1.5 + 0.2, 0.04);
+    EXPECT_DOUBLE_EQ(f.v, 0.0);
+}
+
+// S 字: 目標が途中で変わっても(R2 を押したり戻したり)、上限は守る
+TEST(InfiniteTools, ProfileKeepsLimitsWhenTargetChanges) {
+    JerkLimitedSpeed f;
+    double prev_v = 0.0;
+    double prev_a = 0.0;
+    for (int i = 0; i < 500; ++i) {
+        const double target = (i / 30) % 2 ? 0.2 : 1.4; // 0.6 秒ごとに切り替える
+        const double v = f.step(target, 1.5, 5.0, 0.02);
+        const double a = (v - prev_v) / 0.02;
+        EXPECT_LE(std::abs(a), 1.5 + 1e-9);
+        EXPECT_LE(std::abs(a - prev_a), 1.5 * 5.0 * 0.02 + 1e-9);
+        prev_v = v;
+        prev_a = a;
+    }
+}
+
+// cap: 向きが崩れた時はすぐ下げ、上向きの加速度を捨てる。その後は 0 から S 字で上げ直す
+TEST(InfiniteTools, ProfileCapThenRestartsSmoothly) {
+    JerkLimitedSpeed f;
+    for (int i = 0; i < 20; ++i) {
+        f.step(1.0, 1.5, 5.0, 0.02);
+    }
+    ASSERT_GT(f.v, 0.1);
+    ASSERT_GT(f.a, 0.0);
+    f.cap(0.0);
+    EXPECT_DOUBLE_EQ(f.v, 0.0);
+    EXPECT_DOUBLE_EQ(f.a, 0.0);
+    const double v1 = f.step(1.0, 1.5, 5.0, 0.02);
+    EXPECT_NEAR(v1, 1.5 * 5.0 * 0.02 * 0.02, 1e-12); // 1周期目の加速度は J dt まで
+    f.cap(2.0);                                      // 上限より下なら何もしない
+    EXPECT_DOUBLE_EQ(f.v, v1);
+}
+
+// S 字: 値が正でなければ、そのまま目標を返す(止まらずに台形の制限だけが残る)
+TEST(InfiniteTools, ProfileInvalidParamsPassThrough) {
+    JerkLimitedSpeed f;
+    EXPECT_DOUBLE_EQ(f.step(0.7, 0.0, 5.0, 0.02), 0.7);
+    EXPECT_DOUBLE_EQ(f.step(0.3, 1.5, 5.0, 0.0), 0.3);
+}
+
+// 向きのずれでの絞り方: 切る(今まで)か cos か
+TEST(InfiniteTools, AlignScale) {
+    EXPECT_DOUBLE_EQ(align_scale(0.29, 0.3, false), 1.0);
+    EXPECT_DOUBLE_EQ(align_scale(0.30, 0.3, false), 0.0);
+    EXPECT_DOUBLE_EQ(align_scale(0.0, 0.3, true), 1.0);
+    EXPECT_NEAR(align_scale(60.0 * kDeg, 0.3, true), 0.5, 1e-12);
+    EXPECT_DOUBLE_EQ(align_scale(90.0 * kDeg, 0.3, true), 0.0);
+    EXPECT_DOUBLE_EQ(align_scale(200.0 * kDeg, 0.3, true), 0.0); // 半周を超えても cos が戻らない
+}

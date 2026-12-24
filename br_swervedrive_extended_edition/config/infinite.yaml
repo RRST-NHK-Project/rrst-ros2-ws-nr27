@@ -52,6 +52,10 @@ infinite_drive:
     use_drive: true               # false = 操舵だけ(駆動には脱力だけを送る)
     drive_max_mps: 1.5            # 走る速さの上限 [m/s]
     drive_accel_mps2: 1.5         # 加速度の上限 [m/s^2]
+    # S 字(提案。TR の tr_dokusute と同じ式)。false なら今までどおり台形(加速度の上限だけ)
+    profile_enable: false         # true = 機体の速さを S 字で上げ下げする(加速度とジャークに上限)
+    profile_accel_mps2: 1.5       # S 字の加速度の上限 [m/s^2](drive_accel_mps2 以下)【仮置き】
+    profile_jerk_norm: 5.0        # J/A [1/s]。5 = 0.2 秒かけて加速度を上げ下げし、5 Hz の揺れを起こさない【仮置き。揺れを測って決める】
     driver_limit_radps: 40.0      # damiao_driver_node・ESP32 の駆動の上限 [rad/s]。これを超えないこと
     steer_driver_limit_radps: 45.6  # damiao_driver_node・ESP32 の操舵の上限 [rad/s]
     steer_speed_ratio: 0.50       # 操舵はその何割で回すか(85%・75%・65% は止まる所で行き過ぎた。2026-12-03)
@@ -62,6 +66,7 @@ infinite_drive:
     steer_kp: 6.0                 # 位置のずれ 1 rad あたりの速度指令 [rad/s]
     steer_hold_tol_rad: 0.01      # ずれがこれ未満なら速度 0 にする [rad、操舵モータ]
     align_tol_rad: 0.3            # 4輪のどれかの向きがこれ以上ずれている間は駆動しない [rad、車輪の向き]
+    align_cos: false              # true = 切る代わりに、一番ずれている輪のずれの cos を4輪にかけて絞る(90°以上で0。提案)
     reverse_threshold_deg: 120.0  # 進む向きからこれを超えて離れた向きは、旋回せずに車輪を逆転する [°]
 
     # ------------------------------------------------------------------

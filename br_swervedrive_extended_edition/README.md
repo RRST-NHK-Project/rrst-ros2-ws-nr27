@@ -66,6 +66,11 @@ ros2 launch br_swervedrive_extended_edition infinite_drive.launch.py use_joy:=fa
   その余裕を取る処理、原点の通過のログと原点の端での補正
 - 4輪の足並み:
   - 4輪のどれかの向きが目標から `align_tol_rad` 以上ずれている間は、4輪とも駆動しない
+    (`align_cos: true` なら、切る代わりに一番ずれている輪のずれの cos を4輪にかけて絞る。90° 以上で 0)
+  - `profile_enable: true` なら、機体の速さ (R2 × `drive_max_mps`) を S 字で上げ下げする
+    (加速度 `profile_accel_mps2`、ジャーク `profile_accel_mps2 × profile_jerk_norm`)。
+    式は TR の `tr_dokusute/include/tr_dokusute/jerk_limited_filter.hpp` を1軸にしたもの (説明は `tr_dokusute/CONTROL_MODEL.md` の 4.2)。
+    向きが揃っていない分は S 字を待たずに下げ、揃ったら S 字で上げ直す。輪ごとの加速度の制限はそのまま残る
   - 回したい輪の駆動の ESC が全部有効になってから、4輪そろって加速する
   - どれか1輪でも見張り (固まり・暴走・位置の数え間違い・故障・返事の途絶) が働いたら、8台とも脱力してノードを終える
 - ログ: 4輪の様子は1行にまとめて `status_log_period_sec` (0.25 秒) ごと、駆動を回している間は `drive_log_period_sec` (0.1 秒) ごと
@@ -100,5 +105,5 @@ colcon test-result --verbose --test-result-base build/br_swervedrive_extended_ed
 ```
 
 `test/test_infinite_tools.cpp` で、逆運動学 (zakinema と同じ値になること、寸法 0 で4輪が同じになること、その場での回転の向き)、速さの縮め方、
-逆転の判定、打ち消しの余裕、加速度の制限を確かめている。書式はチームのテンプレート (`.clang-format`、インデント4) なので、
+逆転の判定、打ち消しの余裕、加速度の制限、S 字、向きのずれでの絞り方を確かめている。書式はチームのテンプレート (`.clang-format`、インデント4) なので、
 uncrustify・cpplint の検査は外している。写した zakinema・matrix は、元の書き方のまま (整形し直していない)。

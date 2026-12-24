@@ -32,6 +32,9 @@ infinite_drive_node : BRの独立ステアリング(独ステ)4輪をPS4で動�
       その輪の走る分を下げて打ち消しを優先する
     ・原点: 原点の端を通るたびにずれをログに出し、ゆっくり通った時だけ直す
   4輪のどれかの向きが目標から align_tol_rad 以上ずれている間は、4輪とも駆動しない(引っ張り合わないため)。
+  align_cos を true にすると、切る代わりに「一番ずれている輪のずれの cos」を4輪にかけて絞る(90°以上なら0)。
+  profile_enable を true にすると、機体の速さ(R2 × 最高速度)を S 字(加速度とジャークに上限)で上げ下げする。
+  式は TR の tr_dokusute(jerk_limited_filter.hpp・CONTROL_MODEL.md の 4.2)と同じ。どちらも false なら今までと同じ動き。
   wheelbase_m・track_m が 0 の間は、4輪とも同じ向き・同じ速さになる(1輪の時と同じ動き)。
 
 ■ 安全のための決まり(どれか1輪でも働いたら、8台とも脱力してノードを終える)
@@ -175,6 +178,10 @@ private:
         p_.steer_kp = dp("steer_kp", 6.0);
         p_.steer_hold_tol_rad = dp("steer_hold_tol_rad", 0.01);
         p_.align_tol_rad = dp("align_tol_rad", 0.3);
+        p_.align_cos = declare_parameter<bool>("align_cos", false);
+        p_.profile_enable = declare_parameter<bool>("profile_enable", false);
+        p_.profile_accel_mps2 = dp("profile_accel_mps2", 1.5);
+        p_.profile_jerk_norm = dp("profile_jerk_norm", 5.0);
         p_.reverse_threshold_rad = dp("reverse_threshold_deg", 120.0) * M_PI / 180.0;
 
         p_.stick_deadzone = dp("stick_deadzone", 0.5);
@@ -236,6 +243,10 @@ private:
         require(steer_driver_limit > 0.0 && steer_driver_limit <= 45.6, "steer_driver_limit_radps は 0〜45.6");
         require(steer_ratio > 0.0 && steer_ratio <= 1.0, "steer_speed_ratio は 0〜1");
         require(p_.drive_max_mps > 0.0 && p_.drive_accel_mps2 > 0.0, "drive_max_mps・drive_accel_mps2 は正の値");
+        // S 字の加速度は輪ごとの加速度の制限(drive_accel_mps2)以下にする。超えると輪ごとの制限で台形に戻る
+        require(p_.profile_accel_mps2 > 0.0 && p_.profile_accel_mps2 <= p_.drive_accel_mps2,
+                "profile_accel_mps2 は 0〜drive_accel_mps2");
+        require(p_.profile_jerk_norm > 0.0, "profile_jerk_norm は正の値");
         require(p_.period_sec > 0.0 && p_.period_sec <= 0.1, "period_sec は 0〜0.1 秒(damiao_driver_node は0.5秒で脱力)");
         require(p_.stall_torque_nm > 0.0 && p_.stall_hold_sec > 0.0 && p_.runaway_hold_sec > 0.0 &&
                     p_.runaway_diff_radps > 0.0 && p_.runaway_over_radps > 0.0,
@@ -413,15 +424,27 @@ private:
                 }
             }
         }
-        // 4輪とも目標の向きに着いてから駆動する(1輪でもずれていたら4輪とも駆動しない)
-        bool all_aligned = true;
+        // 4輪とも目標の向きに着いてから駆動する(既定は1輪でもずれていたら4輪とも駆動しない。
+        // align_cos なら、一番ずれている輪のずれの cos を4輪にかける)
+        double max_err = 0.0;
         for (auto &u : units_) {
-            all_aligned = all_aligned && u->aligned();
+            max_err = std::max(max_err, u->align_error());
+        }
+        const double align = align_scale(max_err, p_.align_tol_rad, p_.align_cos);
+        // 機体の速さ [m/s]。R2 で決めた速さに、向きの揃い具合をかける
+        const double speed_target = r2_on ? r2_ * p_.drive_max_mps * align : 0.0;
+        double speed = speed_target;
+        if (p_.profile_enable) {
+            // 向きが揃っていない分は S 字を待たずに下げる(R2 を戻した時は S 字でゆっくり下げる)
+            if (align < 1.0) {
+                profile_.cap(speed_target);
+            }
+            speed = profile_.step(speed_target, p_.profile_accel_mps2, p_.profile_jerk_norm, p_.period_sec);
         }
         std::array<double, kWheelCount> drive_target{};
-        if (r2_on && all_aligned) {
+        if (speed > 0.0) {
             for (int i = 0; i < kWheelCount; ++i) {
-                drive_target[i] = units_[i]->drive_target_for(r2_ * t[i].speed / p_.drive_max_mps);
+                drive_target[i] = units_[i]->drive_target_for(speed / p_.drive_max_mps * t[i].speed / p_.drive_max_mps);
             }
         }
         // 駆動の ESC が有効になるまで(回したい輪が全部有効になるまで)、4輪とも加速を待つ
@@ -434,6 +457,7 @@ private:
             }
         }
         if (want_any && !all_ready) {
+            profile_.reset(); // 駆動は0のまま待つので、S 字も0から始め直す
             if (!drive_waiting_) {
                 drive_waiting_ = true;
                 drive_wait_since_ = now;
@@ -531,6 +555,7 @@ private:
             }
             drive_waiting_ = false;
             was_active_ = false;
+            profile_.reset();
             if (homing_active_) {
                 RCLCPP_WARN(get_logger(), "原点合わせを中断しました(R1を離した・E-STOP・入力の途絶)");
                 homing_active_ = false;
@@ -553,6 +578,7 @@ private:
                 }
             }
             if (homing_active_) {
+                profile_.reset();
                 homing_all_step(now);
             } else {
                 control_step(now);
@@ -637,6 +663,7 @@ private:
     bool armed_{false}; // R1を一度離したか(起動直後・E-STOP後は押し直しが必要)
     bool estop_{false};
     bool joy_received_{false};
+    JerkLimitedSpeed profile_; // 機体の速さの S 字(profile_enable の時だけ使う)
     bool triangle_prev_{false};
     Clock::time_point last_joy_time_{};
     // 動き方

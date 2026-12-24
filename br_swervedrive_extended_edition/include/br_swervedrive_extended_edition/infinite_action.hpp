@@ -62,6 +62,10 @@ struct Params {
     double steer_kp = 0.0;
     double steer_hold_tol_rad = 0.0;
     double align_tol_rad = 0.0;
+    bool align_cos = false;          // true: 向きのずれの cos で駆動を絞る(false: align_tol_rad で切る)
+    bool profile_enable = false;     // true: 機体の速さを S 字で上げ下げする
+    double profile_accel_mps2 = 0.0; // S 字の加速度の上限 [m/s^2]
+    double profile_jerk_norm = 0.0;  // S 字の J/A [1/s]
     double reverse_threshold_rad = 0.0;
     // 入力
     double stick_deadzone = 0.0;
@@ -234,8 +238,10 @@ public:
     // 向けたい向きを入れる(進む向きから120°を超えたら逆転。1輪の時と同じ)
     void set_heading(double heading);
 
+    // 向きの目標からのずれ [rad、車輪の向き]
+    double align_error() const { return std::abs(steer_pos() - steer_target_) / p_.steer_gear; }
     // 向きが目標に着いているか(車輪の向きで比べる)
-    bool aligned() const { return std::abs(steer_pos() - steer_target_) / p_.steer_gear < p_.align_tol_rad; }
+    bool aligned() const { return align_error() < p_.align_tol_rad; }
 
     // この輪を回したい速さ [駆動モータ rad/s](逆転と駆動の符号を含む)。ratio = 上限に対する割合(0〜1)
     double drive_target_for(double ratio) const;

@@ -64,6 +64,27 @@ double limit_for_coupling(double drive_target, double coupling, double limit);
 // 加速度の制限: current を target へ step だけ近づける
 double ramp(double current, double target, double step);
 
+// 速さ(1つの値)の S 字: 加速度に上限 accel、ジャーク(加速度の変化の速さ)に上限 accel × jerk_norm を付けて
+// 目標へ寄せる。TR の tr_dokusute/jerk_limited_filter.hpp(元は tools/swerve_stack/motion_profile.py)の
+// 式を1軸にしたもの。説明は tr_dokusute/CONTROL_MODEL.md の 4.2。
+//   目標が毎周期変わってもよい(前もって計画を作らず、毎周期「今の差に間に合って止まれる加速度」を選ぶ)。
+//   jerk_norm [1/s] = 加速度を上げ下げするのにかける時間の逆数。5 なら 0.2 秒かけて上げ下げし、5 Hz の揺れを起こさない
+struct JerkLimitedSpeed {
+    double v = 0.0; // 今の速さ
+    double a = 0.0; // 今の加速度
+
+    void reset() { v = a = 0.0; }
+    // 速さを limit より上にしない(向きが揃っていない時などに、S 字を待たずに下げる)。加速度も上向きを捨てる
+    void cap(double limit);
+    // 1周期 dt 進めて、新しい速さを返す。accel・jerk_norm・dt は正にする(正でなければ target をそのまま返す)
+    double step(double target, double accel, double jerk_norm, double dt);
+};
+
+// 向きのずれから、駆動にかける割合(0〜1)を決める。max_err = 4輪のずれの一番大きいもの [rad、車輪の向き]
+//   use_cos = false: ずれが tol 未満なら 1、それ以外は 0(今までの決まり。1輪でもずれていたら4輪とも駆動しない)
+//   use_cos = true : cos(max_err)。90°以上ずれていれば 0。4輪に同じ割合をかけるので、輪どうしの速さの比は崩れない
+double align_scale(double max_err, double tol, bool use_cos);
+
 // ESP32 が送る「端の番号」(serial_rx_<ID> の18番)を読む。
 //   下14bit = 端の回数(1〜16383 で回る)、bit14 = 1 なら原点に入った(OFF→ON)、0 なら抜けた(ON→OFF)。0 = まだ端が無い
 struct EdgeSeq {
