@@ -19,7 +19,7 @@ infinite_drive_node : BRの独立ステアリング(独ステ)4輪をPS4で動�
   R2             : 速さ(押し込むほど速い。最大 drive_max_mps)。
                    スティックを倒していない時は、最後に向けた向きのまま進む
   Options        : E-STOP(R1を離して押し直すと再開)
-  △             : 4輪とも原点合わせ(R1を押したまま。終わるか失敗するまでスティックは効かない)
+  △             : 4輪とも原点合わせをして、車輪を正面に向ける(R1を押したまま。終わるか失敗するまでスティックは効かない)
   ※起動後、最初にR1を押した時に自動で4輪とも原点合わせをする。成功したら、その後はR1を押し直してもしない
     (やり直したい時は△)。失敗・中断した時は動かず、次にR1を押した時に最初からやり直す
 
@@ -355,6 +355,7 @@ private:
             u->start_homing(now);
         }
         homing_active_ = true;
+        homing_facing_ = false;
         auto_homing_pending_ = true; // 4輪とも成功するまでは、次にR1を押した時にやり直す(途中の輪だけ原点が変わったまま動かさない)
         RCLCPP_INFO(get_logger(), "4輪とも原点合わせを始めます(R1を押したまま。離すと中断)");
     }
@@ -377,14 +378,42 @@ private:
                 all_done = false;
             }
         }
-        if (all_done) {
-            homing_active_ = false;
-            auto_homing_pending_ = false; // この後はR1を押し直してもしない(△でやり直せる)
-            last_heading_ = 0.0; // 4輪とも原点の向き(スティックの「上」)から始める
-            last_trans_ = 1.0;
-            last_rot_ = 0.0;
-            RCLCPP_INFO(get_logger(), "4輪とも原点合わせができました。スティックの「上」を決め直しました");
+        if (!all_done) {
+            return;
         }
+        // 4輪とも原点が決まったら、スティックを真上に倒した時と同じ向きにする(輪によっては旋回せずに逆転を使う)
+        if (!homing_facing_) {
+            homing_facing_ = true;
+            facing_started_ = now;
+            facing_aligned_since_ = now;
+            for (auto &u : units_) {
+                u->set_heading(0.0);
+            }
+            RCLCPP_INFO(get_logger(), "4輪とも原点が決まりました。車輪を正面(スティックの「上」)に向けます");
+        }
+        bool all_aligned = true;
+        for (auto &u : units_) {
+            all_aligned = all_aligned && u->aligned();
+        }
+        if (!all_aligned) {
+            facing_aligned_since_ = now;
+            if (now - facing_started_ > std::chrono::duration<double>(p_.homing_timeout_sec)) {
+                RCLCPP_ERROR(get_logger(), "原点合わせをやめました: 車輪を正面に向けるのに時間がかかりすぎました。"
+                                           "R1を押し直すと、4輪とも最初からやり直します");
+                homing_active_ = false;
+                armed_ = false; // R1を押し直すまで動かさない
+            }
+            return;
+        }
+        if (now - facing_aligned_since_ < std::chrono::duration<double>(p_.homing_settle_sec)) {
+            return; // 行き過ぎて通っただけの時に終わらないように、少しの間そろっているのを確かめる
+        }
+        homing_active_ = false;
+        auto_homing_pending_ = false; // この後はR1を押し直してもしない(△でやり直せる)
+        last_heading_ = 0.0;          // 4輪とも正面(スティックの「上」)から始める
+        last_trans_ = 1.0;
+        last_rot_ = 0.0;
+        RCLCPP_INFO(get_logger(), "4輪とも原点合わせができました。車輪は正面を向いています");
     }
 
     // ===================================================================
@@ -648,7 +677,10 @@ private:
     bool was_active_{false};
     bool homing_requested_{false};    // △が押された
     bool auto_homing_pending_{false}; // 原点合わせがまだ成功していない(次にR1を押した時に行う)
-    bool homing_active_{false};       // 4輪の原点合わせ中
+    bool homing_active_{false};       // 4輪の原点合わせ中(最後に正面を向けるまで)
+    bool homing_facing_{false};       // 原点が決まって、車輪を正面に向けている所
+    Clock::time_point facing_started_{};
+    Clock::time_point facing_aligned_since_{};
     double last_heading_{0.0};        // 最後に指令した進む向き [rad](前 = 0、右 = +)
     double last_trans_{1.0};          // 最後に指令した進む量(0 = その場で回転だけ)
     double last_rot_{0.0};            // 最後に指令した回転の量

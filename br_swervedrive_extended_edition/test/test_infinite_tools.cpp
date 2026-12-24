@@ -132,6 +132,17 @@ TEST(InfiniteTools, DecodeEdgeSeq) {
     EXPECT_FALSE(e.on);
 }
 
+// 原点合わせの最後に正面へ向ける: センサーの所の向きが輪ごとに違っても、進む向きは4輪とも正面になる
+TEST(InfiniteTools, FaceFrontAfterHoming) {
+    const double th = 120.0 * kDeg;
+    for (const double offset : {90.0, 180.0, -90.0, -180.0, 0.0, 45.0}) {
+        const auto r = decide_turn(offset * kDeg, false, 0.0, th);
+        const double travel = r.target + (r.reversed ? M_PI : 0.0);
+        EXPECT_NEAR(std::remainder(travel, 2.0 * M_PI), 0.0, 1e-9) << offset;
+        EXPECT_LE(std::abs(r.target - offset * kDeg), 90.0 * kDeg + 1e-9) << offset; // 大きく回らない
+    }
+}
+
 // ±12.5 rad の位置を、つなぎ合わせた位置の上に置き直す(折り返しをまたいでも一番近い所)
 TEST(InfiniteTools, UnwrapNear) {
     // 今 つなぎ合わせて 100.0、帰還は +12.0。端は少し前の +11.9 → 99.9
