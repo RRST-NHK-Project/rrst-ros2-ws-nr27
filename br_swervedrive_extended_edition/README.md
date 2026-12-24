@@ -15,26 +15,29 @@ BR の独ステ**4輪**を PS4 で動かす試験用のパッケージ (ノー�
 
 ## 構成 (マイコン4枚。1輪の構成 × 4)
 
-| 輪 | 位置 | ESP32 の DEVICE_ID【仮】 | 操舵 / 駆動のモータの番号 | 操舵 ESC (ESC_ID / MST_ID) | 駆動 ESC (ESC_ID / MST_ID) | 原点センサー |
+| 輪 | 位置 | ESP32 の DEVICE_ID | 操舵 / 駆動のモータの番号 | 操舵 ESC (ESC_ID / MST_ID) | 駆動 ESC (ESC_ID / MST_ID) | 原点センサー |
 |---|---|---|---|---|---|---|
-| 輪1 | 左前 | 201 | 1 / 2 | 0x01 / 0x021 | 0x02 / 0x022 | `serial_rx_201` の19番 |
-| 輪2 | 右前 | 202 | 3 / 4 | 0x03 / 0x023 | 0x04 / 0x024 | `serial_rx_202` の19番 |
-| 輪3 | 左後 | 203 | 5 / 6 | 0x05 / 0x025 | 0x06 / 0x026 | `serial_rx_203` の19番 |
-| 輪4 | 右後 | 204 | 7 / 8 | 0x07 / 0x027 | 0x08 / 0x028 | `serial_rx_204` の19番 |
+| 輪1 | 左前 | 207 | 3 / 4 | 0x03 / 0x023 | 0x04 / 0x024 | `serial_rx_207` の19番 |
+| 輪2 | 右前 | 201 | 1 / 2 | 0x01 / 0x021 | 0x02 / 0x022 | `serial_rx_201` の19番 |
+| 輪3 | 左後 | 208 | 5 / 6 | 0x05 / 0x025 | 0x06 / 0x026 | `serial_rx_208` の19番 |
+| 輪4 | 右後 | 209 | 7 / 8 | 0x07 / 0x027 | 0x08 / 0x028 | `serial_rx_209` の19番 |
 
-- DEVICE_ID は後から変える予定。202 は ros2can の RobStride、203 は GM6020、204 は `br_ros2can_gateway` の駆動用と同じ番号なので、
-  それらと同時には使えない。変える時は `config/infinite.yaml` の `device_ids` と `damiao_driver_<ID>` の節、
-  `launch/infinite_drive.launch.py` の `DEVICE_IDS` の3か所をそろえる
-- ESP32 のファームは、ros2can の `feature/damiao-per-motor-maxvel` の `soki_damiao_201` (原点センサー付き) の
-  `DEVICE_ID` と `DAMIAO_MOTORS` の2行を変えた写し。ESC の ID は `damiao_ctrl/scripts/dm_usbcan_param.py` で書き込む
+- 基板は右前から反時計回りに 201・207・208・209 と付いている (上から見て、前を上にした時の第一〜第四象限の順)。
+  輪1〜輪4 の順とは違うので、`device_ids`・`steer_motor_numbers`・`drive_motor_numbers` は3つともそろえて並べる
+- PC に USB でつなぐのは 201 (HOST) だけ。207〜209 (ノード) の指令と帰還は、HOST が CAN で中継する
+  (1本の USB で複数の DEVICE_ID を扱える版の ros2can が要る)
+- DEVICE_ID を変える時は、ファーム (HOST の `DAMIAO_RELAY_NODES` も) と `config/infinite.yaml` の `device_ids` と `damiao_driver_<ID>` の節、
+  `launch/infinite_drive.launch.py` の `DEVICE_IDS` をそろえる
+- ESP32 のファームは、ros2can の `generated_firmware/` の `var_damiao_br_u1_host` (201)・`var_damiao_br_u2_node` (207)・
+  `var_damiao_br_u3_node` (208)・`var_damiao_br_u4_node` (209)。VAR 基板用、原点センサー付き。ESC の ID は `damiao_ctrl/scripts/dm_usbcan_param.py` で書き込む
 - `damiao_ctrl` は変えない。`damiao_driver_node` を4つ (`device_id`・`first_motor_number` を変えて) 起動する。
   rrst-ros2-ws の `develop` の版を使う (`main` の版は1台しか扱えず、速度の単位がファームと10倍ずれている)
 - `br_ros2can_gateway` とは同時に上げない (同じ `serial_tx_201` などに送る)
 
 ```
-joy ─→ infinite_drive ─ damiao/motor1〜8/cmd ─→ damiao_driver_201〜204 ⇄ ros2can ⇄ ESP32 ×4 ⇄ DM2325 ×4 / DM-S3519 ×4
+joy ─→ infinite_drive ─ damiao/motor1〜8/cmd ─→ damiao_driver_201・207〜209 ⇄ ros2can ⇄ ESP32 ×4 (USB は 201 だけ) ⇄ DM2325 ×4 / DM-S3519 ×4
             ↑   ├── damiao/motor1〜8/state ──────────────┘
-            └── serial_rx_201〜204[19] (原点センサー ×4)
+            └── serial_rx_201・207〜209[19] (原点センサー ×4)
 ```
 
 ## 動かし方
@@ -51,7 +54,8 @@ ros2 launch br_swervedrive_extended_edition infinite_drive.launch.py use_joy:=fa
 
 - 操作は1輪の時と同じ。R1 を押している間だけ動く、左スティック = 進む向き、R2 = 速さ、Options = E-STOP、
   △ = 4輪とも原点合わせ。右スティックの左右 = その場での回転 (`rotation_max_radps` が 0 の間は効かない)
-- 起動後、最初に R1 を押した時に4輪とも原点合わせをする。1輪でも失敗したら、4輪とも原点は前のまま
+- R1 を押すたびに、4輪とも原点合わせをしてから動く (終わるまでスティックと R2 は効かない)。1輪でも失敗したら動かず、
+  R1 を押し直すと最初からやり直す
 
 ## 4輪への広げ方
 
@@ -90,7 +94,6 @@ ros2can のブランチ `feature/damiao-origin-edge-capture` のファームは�
 
 - 輪ごとの `steer_signs`・`drive_signs`・`drive_coupling` の向き (取り付けが鏡写しなら変わる)、`origin_offset_deg`
 - 寸法 `wheelbase_m`・`track_m`、V2 の車輪の直径
-- 新しい ESP32 3枚の DEVICE_ID と、ESC 6台の ID の書き込み
 
 ## テスト
 

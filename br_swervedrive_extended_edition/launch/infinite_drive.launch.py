@@ -13,7 +13,7 @@ from launch_ros.actions import Node
 from launch_ros.substitutions import FindPackageShare
 
 # 4輪の ESP32 の DEVICE_ID(config/infinite.yaml の device_ids と、damiao_driver_<ID> の節とそろえる)
-DEVICE_IDS = [201, 202, 203, 204]
+DEVICE_IDS = [201, 207, 208, 209]
 
 
 def generate_launch_description():

@@ -10,11 +10,14 @@ infinite_drive:
     # ------------------------------------------------------------------
     # 4輪の並びと番号(配列はどれも 輪1〜輪4 の順。輪1=左前 輪2=右前 輪3=左後 輪4=右後)
     # ------------------------------------------------------------------
-    # ESP32 の DEVICE_ID(serial_rx_<ID> の19番に、その輪の原点センサーの値が入る)【仮】後から変える
-    device_ids: [201, 202, 203, 204]
+    # 基板は右前から反時計回りに 右前=201 左前=207 左後=208 右後=209。
+    # PC に USB でつなぐのは 201(HOST)だけで、207〜209 は CAN で中継される。
+    # 下の3つ(device_ids・steer_motor_numbers・drive_motor_numbers)は、必ずそろえて並べる
+    # ESP32 の DEVICE_ID(serial_rx_<ID> の19番に、その輪の原点センサーの値が入る)
+    device_ids: [207, 201, 208, 209]
     # damiao_driver_node のモータの番号(damiao/motorN/cmd・state の N)
-    steer_motor_numbers: [1, 3, 5, 7]
-    drive_motor_numbers: [2, 4, 6, 8]
+    steer_motor_numbers: [3, 1, 5, 7]
+    drive_motor_numbers: [4, 2, 6, 8]
     # 右に倒して車輪が左を向く輪は -1.0 にする【仮】
     steer_signs: [1.0, 1.0, 1.0, 1.0]
     # 車輪の前後が逆の輪は -1.0 にする【仮】
@@ -141,9 +144,9 @@ damiao_driver_201:
     max_vel_per_motor: [45.6, 40.0]   # 操舵 DM2325, 駆動 DM3519
     publish_rate_hz: 50.0
 
-damiao_driver_202:
+damiao_driver_207:
   ros__parameters:
-    device_id: 202
+    device_id: 207
     motor_count: 2
     first_motor_number: 3
     cmd_timeout_sec: 0.5
@@ -151,9 +154,9 @@ damiao_driver_202:
     max_vel_per_motor: [45.6, 40.0]
     publish_rate_hz: 50.0
 
-damiao_driver_203:
+damiao_driver_208:
   ros__parameters:
-    device_id: 203
+    device_id: 208
     motor_count: 2
     first_motor_number: 5
     cmd_timeout_sec: 0.5
@@ -161,9 +164,9 @@ damiao_driver_203:
     max_vel_per_motor: [45.6, 40.0]
     publish_rate_hz: 50.0
 
-damiao_driver_204:
+damiao_driver_209:
   ros__parameters:
-    device_id: 204
+    device_id: 209
     motor_count: 2
     first_motor_number: 7
     cmd_timeout_sec: 0.5
