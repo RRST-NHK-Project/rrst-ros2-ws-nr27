@@ -1,0 +1,16 @@
+# =====================================================================
+# br_reach_for_l2_extended_edition の damiao_driver_node の値
+#   昇降と推進の動きの値は src/reach_300mm_damiao_patched.cpp の先頭の #define にある。
+#   damiao_ctrl は変えずに、ここで値を渡す。rrst-ros2-ws の develop の版を使うこと。
+# =====================================================================
+damiao_driver_211:
+  ros__parameters:
+    device_id: 211             # マイコン(MODE_DAMIAO)の DEVICE_ID
+    motor_count: 1             # つないだ台数 = config.hpp の DAMIAO_MOTORS の行数
+    # damiao/motor9 になる(cpp の DRIVE_MOTOR_NUMBER とそろえる)。
+    # 1〜8 は独ステ4輪(br_swervedrive_extended_edition)が使うので避けた
+    first_motor_number: 9
+    cmd_timeout_sec: 0.5
+    feedback_timeout_sec: 0.5
+    max_vel_per_motor: [45.6]  # [rad/s] ファームの上限と同じ値にする。実際の速さは cpp の MAX_DRIVE_VEL
+    publish_rate_hz: 50.0
