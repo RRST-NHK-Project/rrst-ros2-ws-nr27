@@ -1,5 +1,6 @@
 /*
-infinite_drive_node : BRの独立ステアリング(独ステ)4輪をPS4で動かすノード(ノード名・実行ファイル名は infinite_drive)
+infinite_drive_node : BRの独立ステアリング(独ステ)4輪をPS4か自動の層の指令で動かすノード
+  (ノード名・実行ファイル名は infinite_drive)
   このファイルはノード本体(入力・機体全体の動かし方・中断と停止の判断)。1輪の動き(原点合わせ・操舵・駆動・
   打ち消し・見張り)は部品 src/infinite_action.cpp(Swerve1Unit)にある。
   br_swervedrive の infinite_ctrl_node(1輪)と同じ制御を、逆運動学で4輪それぞれに使う。
@@ -23,6 +24,12 @@ infinite_drive_node : BRの独立ステアリング(独ステ)4輪をPS4で動�
   △             : 4輪とも原点合わせをして、車輪を正面に向ける(R1を押したまま。終わるか失敗するまでスティックは効かない)
   ※起動後、最初にR1を押した時に自動で4輪とも原点合わせをする。成功したら、その後はR1を押し直してもしない
     (やり直したい時は△)。失敗・中断した時は動かず、次にR1を押した時に最初からやり直す
+
+■ 自動の層から動かす(command_source: module_cmd。PS4 は読まない)
+  /drive/module_cmd([δ0..δ3, s0..s3]、仲介ノード br_ros2can_gateway と同じ形)の輪ごとの向きと速さで動く。
+  ~/arm の合図(auto_arm なら最初の 0 でない指令)で原点合わせをしてから動く。
+  /mission_fsm/estop・指令の途絶(module_cmd_timeout_sec)・serial_tx_<ID> のほかの送り手で脱力し、次の合図まで止める。
+  /mission_fsm/freeze が true の間は駆動 0 で向きを保つ。/drive/module_state・/hw/status はどちらの時も出す
 
 ■ 4輪への広げ方
   スティックから機体の速度(前・左・回転)を作り、逆運動学(br_swervedrive から写した zakinema の
@@ -52,6 +59,8 @@ Copyright (c) 2026 RRST-NHK-Project
 SPDX-License-Identifier: MIT
 */
 
+#include <unistd.h>
+
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -70,6 +79,11 @@ SPDX-License-Identifier: MIT
 // ROS
 #include "rclcpp/rclcpp.hpp"
 #include "sensor_msgs/msg/joy.hpp"
+#include "std_msgs/msg/bool.hpp"
+#include "std_msgs/msg/empty.hpp"
+#include "std_msgs/msg/float64_multi_array.hpp"
+#include "std_msgs/msg/string.hpp"
+#include "std_srvs/srv/trigger.hpp"
 
 // 自作
 #include "br_swervedrive_extended_edition/infinite_action.hpp"  // 部品(1輪分: Swerve1Unit・MotorHandle)と Params
@@ -94,11 +108,38 @@ class InfiniteDriveControl : public rclcpp::Node {
       units_.push_back(std::make_unique<Swerve1Unit>(*this, p_, i, mutex_));
     }
 
-    // joyノードのSubscribe
-    joy_sub_ = this->create_subscription<sensor_msgs::msg::Joy>(
-        "joy", 10,
-        std::bind(&InfiniteDriveControl::ps4_listener_callback, this,
-                  std::placeholders::_1));
+    if (p_.module_cmd_mode) {
+      // 自動の層(dev_ws)から指令を受ける。PS4 は読まない(BR は試合中に手動で動かさない)
+      module_cmd_sub_ =
+          this->create_subscription<std_msgs::msg::Float64MultiArray>(
+              "/drive/module_cmd", 10,
+              std::bind(&InfiniteDriveControl::module_cmd_callback, this,
+                        std::placeholders::_1));
+      estop_sub_ = this->create_subscription<std_msgs::msg::Empty>(
+          "/mission_fsm/estop", 10,
+          std::bind(&InfiniteDriveControl::estop_callback, this,
+                    std::placeholders::_1));
+      freeze_sub_ = this->create_subscription<std_msgs::msg::Bool>(
+          "/mission_fsm/freeze", 10,
+          std::bind(&InfiniteDriveControl::freeze_callback, this,
+                    std::placeholders::_1));
+      arm_srv_ = this->create_service<std_srvs::srv::Trigger>(
+          "~/arm", std::bind(&InfiniteDriveControl::arm_callback, this,
+                             std::placeholders::_1, std::placeholders::_2));
+      auto_arm_left_ = p_.auto_arm;
+    } else {
+      // joyノードのSubscribe
+      joy_sub_ = this->create_subscription<sensor_msgs::msg::Joy>(
+          "joy", 10,
+          std::bind(&InfiniteDriveControl::ps4_listener_callback, this,
+                    std::placeholders::_1));
+    }
+    // 4輪の今の向きと速さ・状態(dev_ws の開発 GUI と逆運動学が読む。どちらの出どころでも出す)
+    module_state_pub_ =
+        this->create_publisher<std_msgs::msg::Float64MultiArray>(
+            "/drive/module_state", 10);
+    hw_status_pub_ =
+        this->create_publisher<std_msgs::msg::String>("/hw/status", 10);
 
     // timer_callbackを呼び出すタイマーを作成(period_sec ごと。既定 50回/秒)
     timer_ = create_wall_timer(
@@ -128,7 +169,9 @@ class InfiniteDriveControl : public rclcpp::Node {
     }
     RCLCPP_INFO(get_logger(),
                 "infinite_drive "
-                "を開始します。8台のモータから返事が届くのを待っています…");
+                "を開始します(指令の出どころ: "
+                "%s)。8台のモータから返事が届くのを待っています…",
+                p_.module_cmd_mode ? "/drive/module_cmd" : "PS4");
   }
 
   ~InfiniteDriveControl() override {
@@ -210,6 +253,21 @@ class InfiniteDriveControl : public rclcpp::Node {
     }
     p_.reverse_threshold_rad =
         dp("reverse_threshold_deg", 120.0) * M_PI / 180.0;
+
+    const std::string source =
+        declare_parameter<std::string>("command_source", "joy");
+    p_.module_cmd_mode = source == "module_cmd";
+    {
+      const auto raw = declare_parameter<std::vector<int64_t>>(
+          "module_index", std::vector<int64_t>{0, 3, 1, 2});
+      if (raw.size() != static_cast<size_t>(kWheelCount)) {
+        throw std::runtime_error("module_index は4つ(輪1〜輪4)書いてください");
+      }
+      std::copy(raw.begin(), raw.end(), p_.module_index.begin());
+    }
+    p_.module_cmd_timeout_sec = dp("module_cmd_timeout_sec", 0.2);
+    p_.auto_arm = declare_parameter<bool>("auto_arm", false);
+    p_.estop_hold_sec = dp("estop_hold_sec", 1.0);
 
     p_.stick_deadzone = dp("stick_deadzone", 0.5);
     p_.rotation_deadzone = dp("rotation_deadzone", 0.2);
@@ -304,6 +362,18 @@ class InfiniteDriveControl : public rclcpp::Node {
     require(p_.pos_jump_rad > 0.0 && p_.pos_jump_rad < p_.pos_wrap_rad,
             "pos_jump_rad は 0〜pos_wrap_rad");
     require(p_.joy_timeout_sec > 0.0, "joy_timeout_sec は正の値");
+    require(source == "joy" || source == "module_cmd",
+            "command_source は joy か module_cmd");
+    {
+      std::array<int, kWheelCount> sorted = p_.module_index;
+      std::sort(sorted.begin(), sorted.end());
+      require(sorted == std::array<int, kWheelCount>{0, 1, 2, 3},
+              "module_index は 0〜3 を1つずつ(順番だけ変えてよい)");
+    }
+    require(p_.module_cmd_timeout_sec > 0.0 && p_.module_cmd_timeout_sec <= 0.5,
+            "module_cmd_timeout_sec は 0〜0.5 秒(damiao_driver_node "
+            "は0.5秒で脱力)");
+    require(p_.estop_hold_sec > 0.0, "estop_hold_sec は正の値");
     require(p_.origin_slot < 24, "origin_slot は 0〜23");
     require(p_.origin_edge_pos_slot < 24 && p_.origin_edge_seq_slot < 24 &&
                 p_.origin_edge_pos_slot != p_.origin_edge_seq_slot &&
@@ -408,8 +478,176 @@ class InfiniteDriveControl : public rclcpp::Node {
   }
 
   // ===================================================================
+  // 自動の層からの入力(command_source: module_cmd の時だけ。ここでは値をしまうだけ)
+  //   /drive/module_cmd = [δ0..δ3 [rad], s0..s3 [m/s]](dev_ws の仲介ノードと同じ形)
+  // ===================================================================
+  void module_cmd_callback(
+      const std_msgs::msg::Float64MultiArray::SharedPtr msg) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (msg->data.size() != 2 * static_cast<size_t>(kWheelCount) ||
+        !std::all_of(msg->data.begin(), msg->data.end(),
+                     [](double v) { return std::isfinite(v); })) {
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+                           "/drive/module_cmd の形が違うので無視します"
+                           "(δ4つ・s4つの8個の有限な値)");
+      return;
+    }
+    std::copy(msg->data.begin(), msg->data.end(), module_cmd_.begin());
+    module_cmd_time_ = Clock::now();
+    module_cmd_received_ = true;
+  }
+
+  // 非常停止(層の ~/estop。配線のボタンを読むノードが押している間ずっと送る)
+  void estop_callback(const std_msgs::msg::Empty::SharedPtr) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (auto_armed_) {
+      RCLCPP_WARN(
+          get_logger(),
+          "非常停止を受けました。8台とも脱力します(次の合図まで動かない)");
+    }
+    estop_time_ = Clock::now();
+    estop_seen_ = true;
+  }
+
+  // フリーズ(true の間は駆動を 0 にして向きを保つ。脱力しない。false で合図なしに戻る)
+  void freeze_callback(const std_msgs::msg::Bool::SharedPtr msg) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (msg->data != freeze_) {
+      RCLCPP_INFO(get_logger(), "%s",
+                  msg->data ? "フリーズ(止めて保つ)" : "フリーズを解きました");
+    }
+    freeze_ = msg->data;
+  }
+
+  // ~/arm: 動き始めてよいという合図(止める理由が残っていれば受けない)
+  void arm_callback(const std::shared_ptr<std_srvs::srv::Trigger::Request>,
+                    std::shared_ptr<std_srvs::srv::Trigger::Response> res) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const auto now = Clock::now();
+    res->success = false;
+    if (finished_) {
+      res->message = "ノードは止まっています(起動し直す)";
+    } else if (!started_) {
+      res->message = "まだモータの返事を待っています";
+    } else if (estop_now(now)) {
+      res->message = "非常停止を受けているので、合図を受けない";
+    } else if (spinning()) {
+      res->message = "車輪が回っているので、合図を受けない";
+    } else {
+      arm_requested_ = true;
+      res->success = true;
+      res->message =
+          "合図を受けた(止める理由が残っていれば動かない。/hw/status を見る)";
+    }
+  }
+
+  bool estop_now(Clock::time_point now) const {
+    return estop_seen_ &&
+           now - estop_time_ < std::chrono::duration<double>(p_.estop_hold_sec);
+  }
+  // 脱力中に駆動が暴走の見張りの速さ以上で回っているか(手で押されている・暴走)
+  bool spinning() const {
+    for (const auto &u : units_) {
+      if (std::abs(u->wheel_speed_mps()) / p_.wheel_radius_m * p_.drive_gear >=
+          p_.runaway_diff_radps) {
+        return true;
+      }
+    }
+    return false;
+  }
+  static double seconds(Clock::duration d) {
+    return std::chrono::duration<double>(d).count();
+  }
+
+  // 自動の層の指令で動いてよいかを決める(仲介ノードの Gate と同じ決まり)。
+  //   非常停止・指令の途絶・ほかの送り手 → 脱力し、次の合図(~/arm)まで動かない
+  //   フリーズ → 動いてよいが、駆動は 0 で向きを保つ(hold_ = true)。解けたら合図なしで戻る
+  bool module_gate(Clock::time_point now) {
+    const double age =
+        module_cmd_received_ ? seconds(now - module_cmd_time_) : 1e9;
+    bool moving = false;
+    for (int k = 0; k < kWheelCount; ++k) {
+      moving = moving || std::abs(module_cmd_[kWheelCount + k]) > 1e-6;
+    }
+    const bool arm = arm_requested_ || (auto_arm_left_ && moving);
+    arm_requested_ = false;
+    std::string trip;
+    if (estop_now(now)) {
+      trip = "estop";
+    } else if (others_ > 0) {
+      trip = "other_tx";
+    } else if (age > p_.module_cmd_timeout_sec) {
+      trip = "cmd_lost";
+    }
+    hold_ = false;
+    if (!trip.empty()) {
+      if (auto_armed_) {
+        RCLCPP_WARN(get_logger(), "止めます(%s)。次の合図(~/arm)まで動きません",
+                    trip.c_str());
+      }
+      auto_armed_ = false;
+      reason_ = trip;
+      return false;
+    }
+    if (!auto_armed_) {
+      if (!arm) {
+        return false;  // reason_ は止めた時のまま(起動直後は startup)
+      }
+      auto_armed_ = true;
+      auto_arm_left_ = false;
+      reason_.clear();
+      RCLCPP_INFO(get_logger(), "合図を受けたので動き始めます");
+    }
+    hold_ = freeze_;
+    return true;
+  }
+
+  // 自動の層の指令の1周期。輪ごとの δ・s をそのまま使う(機体の速度の S 字は層の側の仕事)
+  void module_step(Clock::time_point now) {
+    WheelTargets t{};
+    if (!hold_) {
+      for (int i = 0; i < kWheelCount; ++i) {
+        const int k = p_.module_index[i];
+        t[i] = module_to_wheel(module_cmd_[k], module_cmd_[kWheelCount + k],
+                               kModuleStopMps);
+      }
+    }
+    if (!hold_) {
+      // 速さが 0 の輪も δ へ向ける(仲介ノードと同じ)。上流の逆運動学(swerve.py)は、向きが
+      //   合うまで s に cos(目標 − 今の向き) を掛けて 0 近くにするので、向けないと回り始めない
+      for (int i = 0; i < kWheelCount; ++i) {
+        const int k = p_.module_index[i];
+        units_[i]->set_heading(t[i].valid ? t[i].heading
+                                          : heading_from_delta(module_cmd_[k]));
+      }
+    }
+    // 上限を超える輪があれば4輪を同じ割合で縮める(向きの比を変えない)
+    normalize_speeds(t, p_.drive_max_mps);
+    double max_err = 0.0;
+    for (auto &u : units_) {
+      max_err = std::max(max_err, u->align_error());
+    }
+    const double align = align_scale(max_err, p_.align_tol_rad, p_.align_cos);
+    std::array<double, kWheelCount> drive_target{};
+    for (int i = 0; i < kWheelCount; ++i) {
+      if (t[i].valid) {
+        drive_target[i] = units_[i]->drive_target_for(
+            std::min(1.0, t[i].speed * align / p_.drive_max_mps));
+      }
+    }
+    apply_drive(now, drive_target, {});
+  }
+
+  // ===================================================================
   // 原点合わせ(4輪とも同時)
   // ===================================================================
+  // 原点合わせに失敗・時間切れ: PS4 は R1 を押し直すまで、自動の層は次の合図まで動かさない
+  void homing_failed() {
+    armed_ = false;
+    auto_armed_ = false;
+    reason_ = "homing_failed";
+  }
+
   void homing_start(Clock::time_point now) {
     for (auto &u : units_) {
       if (!u->origin_ok(now)) {
@@ -420,7 +658,7 @@ class InfiniteDriveControl : public rclcpp::Node {
             "の%zu番。ESP32のファームが原点センサーに対応しているか確認)",
             u->name().c_str(), u->origin_device_id(), p_.origin_slot);
         auto_homing_pending_ = true;  // 次にR1を押した時にやり直す
-        armed_ = false;               // R1を押し直すまで動かさない
+        homing_failed();              // R1を押し直すまで動かさない
         return;
       }
     }
@@ -449,8 +687,7 @@ class InfiniteDriveControl : public rclcpp::Node {
           v->stop_homing();
         }
         homing_active_ = false;
-        armed_ =
-            false;  // R1を押し直すまで動かさない(何が起きたか人が確かめてから)
+        homing_failed();  // R1を押し直すまで動かさない(何が起きたか人が確かめてから)
         return;
       }
       if (r != Swerve1Unit::HomingResult::kDone) {
@@ -486,7 +723,7 @@ class InfiniteDriveControl : public rclcpp::Node {
                      "車輪を正面に向けるのに時間がかかりすぎました。"
                      "R1を押し直すと、4輪とも最初からやり直します");
         homing_active_ = false;
-        armed_ = false;  // R1を押し直すまで動かさない
+        homing_failed();  // R1を押し直すまで動かさない
       }
       return;
     }
@@ -573,6 +810,14 @@ class InfiniteDriveControl : public rclcpp::Node {
             units_[i]->drive_target_for(drive_t[i].speed / p_.drive_max_mps);
       }
     }
+    apply_drive(now, drive_target, steer_ff);
+  }
+
+  // 操舵と駆動の指令を出す(PS4 と自動の層の共通)。drive_target = 輪ごとの駆動の目標
+  //   [モータ rad/s]、steer_ff = 操舵に足す速さ [車輪の向き rad/s]
+  void apply_drive(Clock::time_point now,
+                   const std::array<double, kWheelCount> &drive_target,
+                   const std::array<double, kWheelCount> &steer_ff) {
     // 駆動の ESC が有効になるまで(回したい輪が全部有効になるまで)、4輪とも加速を待つ
     bool want_any = false;
     bool all_ready = true;
@@ -626,11 +871,16 @@ class InfiniteDriveControl : public rclcpp::Node {
         started_ = true;
         auto_homing_pending_ = true;  // 最初にR1を押した時に原点合わせをする
         RCLCPP_INFO(
-            get_logger(),
-            "準備できました(%s)"
-            "。R1を押している間だけ動きます。最初にR1を押すと4輪とも原点合わせ"
-            "をします",
-            p_.use_drive ? "駆動も使う" : "操舵だけ。駆動には脱力だけを送る");
+            get_logger(), "準備できました(%s)。%s",
+            p_.use_drive ? "駆動も使う" : "操舵だけ。駆動には脱力だけを送る",
+            p_.module_cmd_mode
+                ? (p_.auto_arm
+                       ? "最初に 0 でない /drive/module_cmd "
+                         "が来たら、4輪とも原点合わせをしてから動きます"
+                       : "~/arm の合図で、4輪とも原点合わせをしてから動きます")
+                : "R1を押している間だけ動きます。最初にR1を押すと4輪とも原点合"
+                  "わせ"
+                  "をします");
         RCLCPP_INFO(get_logger(),
                     "寸法 L=%.3fm W=%.3fm 回転の最高%.2frad/s%s  駆動の最高 "
                     "%.2fm/s(モータ%.1frad/s) 加速度%.2fm/s^2  "
@@ -662,6 +912,7 @@ class InfiniteDriveControl : public rclcpp::Node {
       for (auto &u : units_) {
         u->send();  // 待っている間も脱力を送り続ける(止めたままの解除にもなる)
       }
+      publish_feedback(now, false);
       return;
     }
 
@@ -681,18 +932,29 @@ class InfiniteDriveControl : public rclcpp::Node {
       }
     }
 
-    // PS4の入力が使えるか
-    bool input_ok =
-        joy_received_ && now - last_joy_time_ <
-                             std::chrono::duration<double>(p_.joy_timeout_sec);
-    if (count_publishers("joy") > 1) {
-      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
-                           "/joy "
-                           "の送り手が2つ以上います。入力を無視します(ROS_"
-                           "AUTOMATIC_DISCOVERY_RANGE=LOCALHOST を確認)");
-      input_ok = false;
+    update_others(now);
+    bool active = false;
+    if (p_.module_cmd_mode) {
+      active = module_gate(now);
+    } else {
+      // PS4の入力が使えるか
+      bool input_ok = joy_received_ &&
+                      now - last_joy_time_ <
+                          std::chrono::duration<double>(p_.joy_timeout_sec);
+      if (count_publishers("joy") > 1) {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+                             "/joy "
+                             "の送り手が2つ以上います。入力を無視します(ROS_"
+                             "AUTOMATIC_DISCOVERY_RANGE=LOCALHOST を確認)");
+        input_ok = false;
+      }
+      active = input_ok && r1_ && armed_ && !estop_ && others_ == 0;
+      reason_ = !input_ok     ? "joy_lost"
+                : others_ > 0 ? "other_tx"
+                : estop_      ? "estop"
+                : !active     ? "r1"
+                              : "";
     }
-    const bool active = input_ok && r1_ && armed_ && !estop_;
 
     if (!active) {
       // R1を離した・E-STOP・入力が途絶えた → 8台とも脱力
@@ -715,7 +977,17 @@ class InfiniteDriveControl : public rclcpp::Node {
         }
         was_active_ = true;
       }
-      if (auto_homing_pending_ && !homing_active_) {
+      if (hold_ && homing_active_) {
+        // フリーズ中は操舵も回さない。解けたら原点合わせを最初からやり直す
+        for (auto &u : units_) {
+          u->stop_homing();
+        }
+        homing_active_ = false;
+        RCLCPP_WARN(
+            get_logger(),
+            "フリーズしたので原点合わせを中断しました(解けたらやり直す)");
+      }
+      if (auto_homing_pending_ && !homing_active_ && !hold_) {
         homing_requested_ =
             true;  // 最初にR1を押した時と、失敗・中断の後の原点合わせ
       }
@@ -728,6 +1000,8 @@ class InfiniteDriveControl : public rclcpp::Node {
       if (homing_active_) {
         profile_.reset();
         homing_all_step(now);
+      } else if (p_.module_cmd_mode) {
+        module_step(now);
       } else {
         control_step(now);
       }
@@ -757,6 +1031,7 @@ class InfiniteDriveControl : public rclcpp::Node {
     for (auto &u : units_) {
       u->send();
     }
+    publish_feedback(now, active);
 
     // 駆動を回している間は、駆動の様子を4輪まとめて出す(固まりは0.6秒ほどで止まるため)
     bool any_drive = false;
@@ -797,6 +1072,100 @@ class InfiniteDriveControl : public rclcpp::Node {
     }
   }
 
+  // serial_tx_<ID> に damiao_driver_node のほかの送り手がいないか(0.5秒ごと)。
+  //   仲介ノード(br_ros2can_gateway)を同時に起動すると、互いの指令を上書きする
+  void update_others(Clock::time_point now) {
+    if (now - others_checked_ < std::chrono::duration<double>(0.5)) {
+      return;
+    }
+    others_checked_ = now;
+    int others = 0;
+    std::vector<int> devs(p_.device_ids.begin(), p_.device_ids.end());
+    std::sort(devs.begin(), devs.end());
+    devs.erase(std::unique(devs.begin(), devs.end()), devs.end());
+    for (int d : devs) {
+      const auto n = count_publishers("/serial_tx_" + std::to_string(d));
+      if (n > 1) {
+        others += static_cast<int>(n) - 1;
+      }
+    }
+    if (others > 0 && others_ == 0) {
+      RCLCPP_ERROR(
+          get_logger(),
+          "serial_tx_<ID> にほかの送り手が %d います。8台とも脱力します"
+          "(仲介ノード br_ros2can_gateway を同時に起動していないか確認)",
+          others);
+    }
+    others_ = others;
+  }
+
+  // 4輪の今の向き・速さ(/drive/module_state)と、状態(/hw/status。JSON。仲介ノードと同じ欄)を出す。
+  //   並びは /drive/module_cmd と同じモジュールの番号(module_index)
+  void publish_feedback(Clock::time_point now, bool active) {
+    std_msgs::msg::Float64MultiArray st;
+    st.data.assign(2 * kWheelCount, 0.0);
+    std::array<int, 2 * kWheelCount> motor{};
+    double fb_age = 0.0;
+    bool drive_wait = false;
+    for (int i = 0; i < kWheelCount; ++i) {
+      const int k = p_.module_index[i];
+      st.data[k] = heading_to_delta(units_[i]->heading_now());
+      st.data[kWheelCount + k] = units_[i]->wheel_speed_mps();
+      motor[k] = units_[i]->steer_state();
+      motor[kWheelCount + k] = units_[i]->drive_state();
+      fb_age = std::max(fb_age, units_[i]->feedback_age());
+    }
+    drive_wait = drive_waiting_;
+    module_state_pub_->publish(st);
+
+    if (now - last_status_ < std::chrono::duration<double>(0.2)) {
+      return;
+    }
+    last_status_ = now;
+    const bool armed = p_.module_cmd_mode ? auto_armed_ : (armed_ && r1_);
+    std::string mode = "relax";
+    std::string reason = started_ ? reason_ : "startup";
+    if (active) {
+      mode = hold_ ? "hold" : "run";
+      reason = homing_active_ ? "homing" : (hold_ ? "freeze" : "");
+    }
+    double cmd_age = -1.0;
+    if (p_.module_cmd_mode && module_cmd_received_) {
+      cmd_age = seconds(now - module_cmd_time_);
+    } else if (!p_.module_cmd_mode && joy_received_) {
+      cmd_age = seconds(now - last_joy_time_);
+    }
+    bool homed = true;
+    for (auto &u : units_) {
+      homed = homed && u->homed();
+    }
+    std::string j = "{\"source\": \"infinite_drive\", \"command_source\": \"";
+    j += p_.module_cmd_mode ? "module_cmd" : "joy";
+    j += "\", \"mode\": \"" + mode + "\", \"reason\": ";
+    j += reason.empty() ? "null" : "\"" + reason + "\"";
+    j += std::string(", \"armed\": ") + (armed ? "true" : "false");
+    j += std::string(", \"homed\": ") + (homed ? "true" : "false");
+    j += ", \"pid\": " + std::to_string(::getpid()) +
+         ", \"flags\": [], \"motor_status\": [";
+    for (size_t n = 0; n < motor.size(); ++n) {
+      j += (n ? ", " : "") + std::to_string(motor[n]);
+    }
+    j += "], \"others\": " + std::to_string(others_);
+    j += std::string(", \"drive_wait\": ") + (drive_wait ? "true" : "false");
+    char b[96];
+    if (cmd_age >= 0.0) {
+      std::snprintf(b, sizeof(b), ", \"cmd_age\": %.3f", cmd_age);
+    } else {
+      std::snprintf(b, sizeof(b), ", \"cmd_age\": null");
+    }
+    j += b;
+    std::snprintf(b, sizeof(b), ", \"fb_age\": %.3f}", fb_age);
+    j += b;
+    std_msgs::msg::String out;
+    out.data = j;
+    hw_status_pub_->publish(out);
+  }
+
   // 8台とも脱力を送ってからノードを終える
   void finish() {
     finished_ = true;
@@ -813,6 +1182,14 @@ class InfiniteDriveControl : public rclcpp::Node {
   Params p_;
   std::vector<std::unique_ptr<Swerve1Unit>> units_;
   rclcpp::Subscription<sensor_msgs::msg::Joy>::SharedPtr joy_sub_;
+  rclcpp::Subscription<std_msgs::msg::Float64MultiArray>::SharedPtr
+      module_cmd_sub_;
+  rclcpp::Subscription<std_msgs::msg::Empty>::SharedPtr estop_sub_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr freeze_sub_;
+  rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr arm_srv_;
+  rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr
+      module_state_pub_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr hw_status_pub_;
   rclcpp::TimerBase::SharedPtr timer_;
   rclcpp::PreShutdownCallbackHandle shutdown_cb_;
   // タイマー・joy・原点センサー・Ctrl+C時の処理が同時に動かないようにする鍵。finish()の中の
@@ -839,6 +1216,24 @@ class InfiniteDriveControl : public rclcpp::Node {
   // 向きが変わる速さを足すのは、輪の速さがこれ以上の時だけ [m/s](遅いと分母が 0 に近づいて暴れる)
   static constexpr double kSteerFfMinMps = 0.05;
   bool triangle_prev_{false};
+  // 自動の層の入力(command_source: module_cmd)
+  std::array<double, 2 * kWheelCount> module_cmd_{};
+  Clock::time_point module_cmd_time_{};
+  bool module_cmd_received_{false};
+  bool auto_armed_{false};  // 合図(~/arm)を受けて、止める理由が出ていない
+  bool auto_arm_left_{false};  // auto_arm: まだ最初の合図をしていない
+  bool arm_requested_{false};
+  bool estop_seen_{false};
+  Clock::time_point estop_time_{};
+  bool freeze_{false};
+  bool hold_{false};  // フリーズ中(駆動 0・向きを保つ)
+  // 止めている理由(/hw/status の reason。仲介ノードと同じ言葉)
+  std::string reason_{"startup"};
+  int others_{0};  // serial_tx_<ID> のほかの送り手の数
+  Clock::time_point others_checked_{};
+  Clock::time_point last_status_{};
+  // これより遅い輪は向きを変えない [m/s](仲介ノードの逆運動学の wheel_stop と同じ)
+  static constexpr double kModuleStopMps = 1e-3;
   Clock::time_point last_joy_time_{};
   // 動き方
   bool was_active_{false};

@@ -174,4 +174,15 @@ EdgeSeq decode_edge_seq(int raw);
 double unwrap_near(double ref_unwrapped, double ref_raw, double raw,
                    double wrap);
 
+// 自動の層(dev_ws)のモジュールの指令 /drive/module_cmd と、この輪の決まりの間の換算。
+//   向こうの決まり: δ = 車輪の向き [rad](x 軸 = 前から反時計回りが +)、s = 車輪の速さ
+//   [m/s](負なら δ の逆へ転がる)。こちらは heading = 前 = 0・時計回りが +、速さは 0 以上
+//   s が負なら向きを 180° 回して速さを正にする。heading は −π〜π に入れる
+WheelTarget module_to_wheel(double delta, double s, double min_speed);
+// 逆向き: 今の車輪の向き(heading)と、その向きへ転がる速さ(負もある)を δ・s にする
+//   (/drive/module_state 用)。δ は −π〜π
+double heading_to_delta(double heading);
+// δ だけを車輪の向き(heading、−π〜π)にする(速さが 0 で向きの正負が決まらない時)
+double heading_from_delta(double delta);
+
 }  // namespace infinite_drive

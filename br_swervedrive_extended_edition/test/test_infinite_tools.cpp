@@ -393,4 +393,25 @@ TEST(InfiniteTools, FightRatio) {
   EXPECT_DOUBLE_EQ(fight_ratio(front, {0.1, 0.0, 0.0, 0.0}, L, W), -1.0);
 }
 
+// /drive/module_cmd の δ(反時計回り)と s(負もある)を、車輪の向き(時計回り)と速さにする
+TEST(ModuleCmd, ConvertsDeltaAndSpeed) {
+  const auto left = module_to_wheel(M_PI / 2.0, 1.0, 1e-3);  // 左へ
+  EXPECT_NEAR(left.heading, -M_PI / 2.0, 1e-12);
+  EXPECT_NEAR(left.speed, 1.0, 1e-12);
+  EXPECT_TRUE(left.valid);
+  const auto back = module_to_wheel(0.0, -0.5, 1e-3);  // 前向きのまま後ろへ
+  EXPECT_NEAR(std::abs(back.heading), M_PI, 1e-12);
+  EXPECT_NEAR(back.speed, 0.5, 1e-12);
+  const auto right =
+      module_to_wheel(M_PI / 2.0, -1.0, 1e-3);  // 左向きで負 = 右へ
+  EXPECT_NEAR(right.heading, M_PI / 2.0, 1e-12);
+  EXPECT_FALSE(
+      module_to_wheel(1.0, 0.0, 1e-3).valid);  // 止まっている輪は向きを変えない
+  EXPECT_NEAR(heading_to_delta(M_PI / 2.0), -M_PI / 2.0,
+              1e-12);  // 右向き = δ −90°
+  EXPECT_NEAR(heading_to_delta(-3.0 * M_PI / 2.0), -M_PI / 2.0, 1e-12);
+  EXPECT_NEAR(heading_from_delta(M_PI / 4.0), -M_PI / 4.0, 1e-12);
+  EXPECT_NEAR(heading_from_delta(heading_to_delta(2.0)), 2.0, 1e-12);
+}
+
 }  // namespace infinite_drive

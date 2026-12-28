@@ -10,6 +10,7 @@ Copyright (c) 2026 RRST-NHK-Project
 SPDX-License-Identifier: MIT
 */
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -75,6 +76,16 @@ struct Params {
       false;  // true: S 字の速度と加速度から、車輪の向きが変わる速さを操舵に足す
   double profile_jerk_norm = 0.0;  // S 字の J/A [1/s]
   double reverse_threshold_rad = 0.0;
+  // 指令の出どころ(command_source)。false = PS4(joy)、true = 自動の層の /drive/module_cmd
+  bool module_cmd_mode = false;
+  // 輪1〜輪4 が /drive/module_cmd の何番のモジュールか(dev_ws は 0 左前・1 左後・2 右後・3 右前)
+  std::array<int, kWheelCount> module_index{0, 3, 1, 2};
+  double module_cmd_timeout_sec =
+      0.2;  // これより古い指令なら脱力して、次の合図まで止める
+  bool auto_arm =
+      false;  // true = 最初に 0 でない指令が来た時に、合図なしで動き始める(シム用)
+  double estop_hold_sec =
+      1.0;  // 非常停止を1通受けてから、押されているとみなす時間 [s]
   // 入力
   double stick_deadzone = 0.0;
   double rotation_deadzone = 0.0;
@@ -302,6 +313,16 @@ class Swerve1Unit {
   // 駆動が車輪の進む向きへ出している力 [N](測ったトルク × 歯車の比 ÷ 車輪の半径)
   double drive_force_n() const {
     return drive_sign_ * drive_.torque() * p_.drive_gear / p_.wheel_radius_m;
+  }
+  // 今の車輪の速さ [m/s](heading_now の向きへ転がる速さ。負なら逆へ)。
+  //   操舵で転がる分(drive_coupling の打ち消し)を引いた、駆動の帰還から出す
+  double wheel_speed_mps() const;
+  // モータの状態(0=脱力 1=有効 それ以外=故障)と、帰還の古さ [s](操舵だけの時は操舵だけ)
+  int steer_state() const { return steer_.state(); }
+  int drive_state() const { return drive_.state(); }
+  double feedback_age() const {
+    return p_.use_drive ? std::max(steer_.state_age(), drive_.state_age())
+                        : steer_.state_age();
   }
 
   void send();

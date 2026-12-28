@@ -2,7 +2,7 @@
 
 担当は Kaho-YAMAMOTO (BR)。担当者の指示なしに名前も中身も変えない。
 
-BR の独ステ**4輪**を PS4 で動かす試験用のパッケージ (ノード `infinite_drive`)。
+BR の独ステ**4輪**を PS4 か自動の層 (dev_ws) の指令で動かすパッケージ (ノード `infinite_drive`)。
 1輪の `br_swervedrive` (`infinite_ctrl_node`) と同じ制御を、逆運動学で4輪それぞれに使う。1輪の版はそのまま残してある。
 仕様の正本は `src/infinite_drive_node.cpp` の先頭のコメント。**値はすべて `config/infinite.yaml`** にある (変えたらビルドし直す)。
 
@@ -34,7 +34,8 @@ BR の独ステ**4輪**を PS4 で動かす試験用のパッケージ (ノー�
   `var_damiao_br_u3_node` (208)・`var_damiao_br_u4_node` (209)。VAR 基板用、原点センサー付き。ESC の ID は `damiao_ctrl/scripts/dm_usbcan_param.py` で書き込む
 - `damiao_ctrl` は変えない。`damiao_driver_node` を4つ (`device_id`・`first_motor_number` を変えて) 起動する。
   rrst-ros2-ws の `develop` の版を使う (`main` の版は1台しか扱えず、速度の単位がファームと10倍ずれている)
-- `br_ros2can_gateway` とは同時に上げない (同じ `serial_tx_201` などに送る)
+- `br_ros2can_gateway` の仲介ノードとは同時に上げない (同じ `serial_tx_201` などに送る)。
+  `serial_tx_<ID>` に `damiao_driver_node` のほかの送り手が見つかったら、8台とも脱力する (0.5 秒ごとに確かめる)
 
 ```
 joy ─→ infinite_drive ─ damiao/motor1〜8/cmd ─→ damiao_driver_201・207〜209 ⇄ ros2can ⇄ ESP32 ×4 (USB は 201 だけ) ⇄ DM2325 ×4 / DM-S3519 ×4
@@ -59,6 +60,34 @@ ros2 launch br_swervedrive_extended_edition infinite_drive.launch.py use_joy:=fa
   `rotation_max_radps` が 0 の間は効かない)
 - 起動後、最初に R1 を押した時に4輪とも原点合わせをし、最後に車輪を正面 (スティックの「上」) に向ける (終わるまでスティックと R2 は効かない)。成功したら、その後は R1 を
   押し直してもしない (やり直したい時は △)。失敗・中断した時は動かず、次に R1 を押した時に最初からやり直す
+
+## 自動の層から動かす (`command_source: module_cmd`)
+
+2026-12-28 に、BR のモータに書く道をこのノード1本にすると決めた (dev_ws の自動の層も、仲介ノード
+`br_ros2can_gateway` ではなくここを通す)。ステアは速度制御で何周でも回れる形のまま使う。
+
+```bash
+ros2 launch br_swervedrive_extended_edition infinite_drive.launch.py command_source:=module_cmd   # joy_node は起動しない
+ros2 service call /infinite_drive/arm std_srvs/srv/Trigger    # 合図。原点合わせをしてから、指令どおりに動く
+```
+
+| 口 | 型 | 中身 |
+|---|---|---|
+| `/drive/module_cmd` (受ける) | `std_msgs/Float64MultiArray` | `[δ0..δ3 (rad), s0..s3 (m/s)]`。仲介ノードと同じ形・同じモジュールの番号 (0 左前・1 左後・2 右後・3 右前)。δ は前から反時計回りが +、s が負なら δ の逆へ転がる |
+| `/mission_fsm/estop` (受ける) | `std_msgs/Empty` | 非常停止。8台とも脱力し、次の合図まで動かない (`estop_hold_sec` の間は合図も受けない) |
+| `/mission_fsm/freeze` (受ける) | `std_msgs/Bool` | true の間は駆動を 0 にして向きを保つ (脱力しない)。false で合図なしに戻る。原点合わせの途中なら中断して、解けたらやり直す |
+| `~/arm` (サービス) | `std_srvs/Trigger` | 動いてよいという合図。非常停止の後・車輪が回っている時は受けない。`auto_arm: true` (シム用) なら、最初に 0 でない指令が来た時に合図したことにする |
+| `/drive/module_state` (出す) | `std_msgs/Float64MultiArray` | `[δ0..δ3, s0..s3]`。今の車輪の向きと、その向きへ転がる速さ (操舵で転がる分の打ち消しを引いた値)。PS4 の時も出す |
+| `/hw/status` (出す) | `std_msgs/String` (JSON) | 仲介ノードと同じ欄 (`mode` = run / hold / relax、`reason`、`armed`、`motor_status` (操舵4つ・駆動4つの状態)、`others`、`cmd_age`、`fb_age`) に、`source`・`command_source`・`homed` を足したもの。0.2 秒ごと。PS4 の時も出す |
+
+- `module_cmd_timeout_sec` (0.2 秒) 指令が来なければ脱力し、次の合図まで止める (仲介ノードと同じ)
+- 速さが 0 の輪も δ へ向ける。上流の逆運動学 (`br_ros2can_gateway` の `swerve.py`) は、向きが合うまで s に
+  cos (目標 − 今の向き) を掛けて 0 近くにするので、向けないと回り始めない
+- 輪ごとの δ・s をそのまま使い、機体の速度の S 字 (`profile_enable`) と `steer_ff` は使わない (加減速は上流の仕事)。
+  4輪の足並み (`align_tol_rad`・`align_cos`)、120° を超えたら逆転、加速度の制限、打ち消し、見張りは PS4 の時と同じ
+- 原点合わせに失敗したら、次の合図まで動かない
+- まだ無いもの: 入力用の ESP32 (101) のスタートスイッチ・配線の非常停止ボタン・フリーズの受信機・測定輪を読むこと
+  (今は仲介ノードが読んでいる)、上流の逆運動学の寸法 (`swerve.yaml` の `modules` は ±0.15 m、ここは 0.36 m 四方) を1つにすること
 
 ## 4輪への広げ方
 
@@ -118,7 +147,8 @@ colcon test-result --verbose --test-result-base build/br_swervedrive_extended_ed
 ```
 
 `test/test_infinite_tools.cpp` で、逆運動学 (zakinema と同じ値になること、寸法 0 で4輪が同じになること、その場での回転の向き)、速さの縮め方、
-逆転の判定、打ち消しの余裕、加速度の制限、S 字、向きのずれでの絞り方、向きが変わる速さ、喧嘩率を確かめている。
+逆転の判定、打ち消しの余裕、加速度の制限、S 字、向きのずれでの絞り方、向きが変わる速さ、喧嘩率、
+`/drive/module_cmd` の δ・s との換算を確かめている。
 `colcon test` では cpplint (下の「コード規約」) も回る。
 
 ## コード規約

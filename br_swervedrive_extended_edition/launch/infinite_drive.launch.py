@@ -1,6 +1,8 @@
 """
 独ステ4輪を動かす: damiao_driver_node を4つ・joy_node・infinite_drive をまとめて起動する.
 
+command_source:=module_cmd なら joy_node は起動せず、自動の層の /drive/module_cmd で動く。
+
 ros2can は別のターミナルで先に起動する(ros2 run ros2can ros2can)。
 値はすべて config/infinite.yaml(ノード名がキー)。
 """
@@ -8,7 +10,8 @@ ros2can は別のターミナルで先に起動する(ros2 run ros2can ros2can)�
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, SetEnvironmentVariable
 from launch.conditions import IfCondition
-from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
+from launch.substitutions import (
+    LaunchConfiguration, PathJoinSubstitution, PythonExpression)
 from launch_ros.actions import Node
 from launch_ros.substitutions import FindPackageShare
 
@@ -21,6 +24,9 @@ def generate_launch_description():
     config_file = PathJoinSubstitution(
         [FindPackageShare('br_swervedrive_extended_edition'), 'config', 'infinite.yaml'])
     use_joy = LaunchConfiguration('use_joy')
+    source = LaunchConfiguration('command_source')
+    # PS4 で動かす時だけ joy_node を起動する
+    joy_needed = PythonExpression(["'", use_joy, "' == 'true' and '", source, "' == 'joy'"])
 
     drivers = [
         Node(
@@ -40,6 +46,9 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'use_joy', default_value='true',
             description='joy_node も起動するか(別のターミナルで起動しているなら false)'),
+        DeclareLaunchArgument(
+            'command_source', default_value='joy',
+            description='joy = PS4、module_cmd = 自動の層の /drive/module_cmd(config/infinite.yaml)'),
         *drivers,
         Node(
             package='joy',
@@ -48,13 +57,13 @@ def generate_launch_description():
             output='screen',
             # autorepeat_rate: 入力に変化が無くても /joy を送り直す周期 [Hz]。生存確認に使うので 0 にしない
             parameters=[{'autorepeat_rate': 20.0, 'deadzone': 0.05}],
-            condition=IfCondition(use_joy),
+            condition=IfCondition(joy_needed),
         ),
         Node(
             package='br_swervedrive_extended_edition',
             executable='infinite_drive',
             name='infinite_drive',
             output='screen',
-            parameters=[config_file],
+            parameters=[config_file, {'command_source': source}],
         ),
     ])

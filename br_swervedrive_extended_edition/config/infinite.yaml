@@ -57,6 +57,20 @@ infinite_drive:
     wheel_radius_m: 0.040       # 車輪の半径 [m]
 
     # ------------------------------------------------------------------
+    # 指令の出どころ
+    # ------------------------------------------------------------------
+    # joy = PS4(今までどおり。R1 を押している間だけ動く)。
+    # module_cmd = 自動の層(dev_ws)の /drive/module_cmd([δ0..δ3 rad, s0..s3 m/s]、br_ros2can_gateway の仲介ノードと同じ形)。
+    #   PS4 は読まない。~/arm(std_srvs/Trigger)の合図で原点合わせをしてから動く。
+    #   /mission_fsm/estop で脱力して次の合図まで止める。/mission_fsm/freeze が true の間は駆動 0 で向きを保つ。
+    #   /drive/module_state・/hw/status はどちらの出どころでも出す(開発 GUI が読む)
+    command_source: joy
+    module_index: [0, 3, 1, 2]    # 輪1〜輪4 が /drive/module_cmd の何番か(dev_ws は 0 左前・1 左後・2 右後・3 右前)
+    module_cmd_timeout_sec: 0.2   # /drive/module_cmd がこれだけ来なければ脱力し、次の合図まで止める(仲介ノードの cmd_timeout と同じ)
+    auto_arm: false               # true = 最初に 0 でない指令が来たら合図なしで動き始める(シム用。仲介ノードの --auto-arm と同じ)
+    estop_hold_sec: 1.0           # 非常停止を1通受けてから、押されているとみなす時間 [s](仲介ノードの --estop-hold と同じ)
+
+    # ------------------------------------------------------------------
     # 速さ
     # ------------------------------------------------------------------
     use_drive: true               # false = 操舵だけ(駆動には脱力だけを送る)

@@ -442,6 +442,17 @@ void Swerve1Unit::drive_step(double drive_target, bool all_ready,
   }
 }
 
+double Swerve1Unit::wheel_speed_mps() const {
+  if (!p_.use_drive) {
+    return 0.0;
+  }
+  const double steer_wheel_radps =
+      steer_sign_ * steer_.velocity() / p_.steer_gear;
+  const double roll_radps =
+      drive_.velocity() - drive_coupling_ * steer_wheel_radps;
+  return drive_sign_ * roll_radps / p_.drive_gear * p_.wheel_radius_m;
+}
+
 void Swerve1Unit::send() {
   steer_.send();
   drive_.send();

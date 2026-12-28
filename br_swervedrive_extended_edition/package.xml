@@ -14,6 +14,7 @@
   <depend>sensor_msgs</depend>
   <!-- 写した matrix.h(zakinema が使う)が geometry_msgs のヘッダを読む -->
   <depend>geometry_msgs</depend>
+  <depend>std_srvs</depend>
   <exec_depend>joy</exec_depend>
   <!-- 実行時に damiao_driver_node(damiao/motorN/cmd・state)が必要。rrst-ros2-ws の develop の版を使う -->
   <exec_depend>damiao_ctrl</exec_depend>

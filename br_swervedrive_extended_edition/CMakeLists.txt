@@ -10,6 +10,7 @@ find_package(rclcpp REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
+find_package(std_srvs REQUIRED)
 
 # 逆運動学・逆転の判定などの計算(gtest で確かめる)。
 # 逆運動学は br_swervedrive から写した zakinema(SwerveDrive_IK)と matrix を使う。
@@ -24,7 +25,7 @@ ament_target_dependencies(infinite_tools "rclcpp" "geometry_msgs")
 # 独ステ4輪を PS4 で動かすノード(本体 infinite_drive_node.cpp + 部品 infinite_action.cpp)
 add_executable(infinite_drive src/infinite_drive_node.cpp src/infinite_action.cpp)
 target_compile_features(infinite_drive PUBLIC cxx_std_17)
-ament_target_dependencies(infinite_drive "rclcpp" "std_msgs" "sensor_msgs")
+ament_target_dependencies(infinite_drive "rclcpp" "std_msgs" "sensor_msgs" "std_srvs")
 target_link_libraries(infinite_drive infinite_tools)
 
 install(TARGETS infinite_drive DESTINATION lib/${PROJECT_NAME})

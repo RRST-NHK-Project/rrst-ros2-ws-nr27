@@ -293,4 +293,26 @@ double align_scale(double max_err, double tol, bool use_cos) {
   return max_err < M_PI / 2.0 ? std::cos(max_err) : 0.0;
 }
 
+WheelTarget module_to_wheel(double delta, double s, double min_speed) {
+  WheelTarget t;
+  double heading = -delta;
+  double speed = s;
+  if (speed < 0.0) {
+    heading += M_PI;
+    speed = -speed;
+  }
+  t.heading = std::remainder(heading, 2.0 * M_PI);
+  t.speed = speed;
+  t.valid = speed >= min_speed && std::isfinite(heading);
+  return t;
+}
+
+double heading_from_delta(double delta) {
+  return std::remainder(-delta, 2.0 * M_PI);
+}
+
+double heading_to_delta(double heading) {
+  return std::remainder(-heading, 2.0 * M_PI);
+}
+
 }  // namespace infinite_drive
