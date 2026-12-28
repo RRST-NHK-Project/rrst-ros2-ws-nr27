@@ -33,12 +33,21 @@ install(DIRECTORY config launch DESTINATION share/${PROJECT_NAME})
 if(BUILD_TESTING)
   find_package(ament_lint_auto REQUIRED)
   find_package(ament_cmake_gtest REQUIRED)
-  # 書式はチームのテンプレート(.clang-format、インデント4)に合わせているので、
-  # ROS の既定の書式の検査(uncrustify・cpplint)は外す。著作権表記の検査も、方針が決まるまで外す。
-  set(ament_cmake_uncrustify_FOUND TRUE)
-  set(ament_cmake_cpplint_FOUND TRUE)
-  set(ament_cmake_copyright_FOUND TRUE)
+  # C++ は Google C++ Style Guide に従う(README の「コード規約」)。書式はルートの .clang-format(Google)、
+  # 規約は cpplint(Google 製)で見る。uncrustify は ROS 2 の書式を強いて Google と食い違うので使わない。
+  # 著作権表記の検査は、方針が決まるまで外す(tr_dokusute と同じ)
+  # cpplint は自動のものを外して、下でファイルを指定して呼ぶ
+  list(APPEND AMENT_LINT_AUTO_EXCLUDE
+    ament_cmake_copyright ament_cmake_uncrustify ament_cmake_cpplint)
   ament_lint_auto_find_test_dependencies()
+  # br_swervedrive から写したままの zakinema・matrix は、元と同じに保つので検査しない
+  find_package(ament_cmake_cpplint REQUIRED)
+  ament_cpplint(
+    src/infinite_action.cpp src/infinite_drive_node.cpp src/infinite_tools.cpp
+    include/br_swervedrive_extended_edition/infinite_action.hpp
+    include/br_swervedrive_extended_edition/infinite_tools.hpp
+    test/test_infinite_tools.cpp
+    FILTERS "-legal/copyright")
 
   ament_add_gtest(test_infinite_tools test/test_infinite_tools.cpp)
   target_link_libraries(test_infinite_tools infinite_tools)

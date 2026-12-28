@@ -73,6 +73,18 @@ ros2 launch br_swervedrive_extended_edition infinite_drive.launch.py use_joy:=fa
   その余裕を取る処理、原点の通過のログと原点の端での補正
 - 4輪の足並み:
   - 4輪のどれかの向きが目標から `align_tol_rad` 以上ずれている間は、4輪とも駆動しない
+    (`align_cos: true` なら、切る代わりに一番ずれている輪のずれの cos を4輪にかけて絞る。90° 以上で 0)
+  - `profile_enable: true` なら、機体の速度 (前・左・回転) をまとめて S 字で上げ下げする
+    (加速度 `profile_accel_mps2`・角加速度 `profile_alpha_radps2`、ジャークはそれぞれの `profile_jerk_norm` 倍)。
+    式は TR の `tr_dokusute/include/tr_dokusute/jerk_limited_filter.hpp` と同じ (説明は `tr_dokusute/CONTROL_MODEL.md` の 4.2)。
+    車輪は S 字で出した速度の向きに向けるので、走りながら左スティックの向きを変えても駆動を切らず、少しずつ曲がる。
+    回転から手を離した時も、回転の形のまま減速する。止まっている時 (輪の速さ 0.02 m/s 未満) は、今までどおり操作した向きに向ける。
+    向きが揃っていない分は S 字を待たずに下げ、揃ったら S 字で上げ直す。輪ごとの加速度の制限はそのまま残る
+  - `steer_ff: true`(`profile_enable` と一緒に)なら、車輪の向きが変わるべき速さ
+    θ̇ = −(v_ix a_iy − v_iy a_ix)/|v_i|²(S 字の速度と加速度から。輪の速さ 0.05 m/s 未満は 0)を操舵の速度指令に足す。
+    P 制御は「計算した回り方からのずれ」だけを直すので、走りながら曲がる時の操舵の遅れが減る
+  - `[駆動]` のログの「喧嘩率」= 測ったトルクから出した輪の力のうち、機体を動かさずに打ち消し合っている割合
+    (力を機体の [Fx, Fy, Mz] に効く成分とそれ以外に分ける)。直進で 2〜3 割を超えるなら、輪どうしが引っ張り合っている
   - 回したい輪の駆動の ESC が全部有効になってから、4輪そろって加速する
   - どれか1輪でも見張り (固まり・暴走・位置の数え間違い・故障・返事の途絶) が働いたら、8台とも脱力してノードを終える
 - ログ: 4輪の様子は1行にまとめて `status_log_period_sec` (0.25 秒) ごと、駆動を回している間は `drive_log_period_sec` (0.1 秒) ごと
@@ -106,5 +118,32 @@ colcon test-result --verbose --test-result-base build/br_swervedrive_extended_ed
 ```
 
 `test/test_infinite_tools.cpp` で、逆運動学 (zakinema と同じ値になること、寸法 0 で4輪が同じになること、その場での回転の向き)、速さの縮め方、
-逆転の判定、打ち消しの余裕、加速度の制限を確かめている。書式はチームのテンプレート (`.clang-format`、インデント4) なので、
-uncrustify・cpplint の検査は外している。写した zakinema・matrix は、元の書き方のまま (整形し直していない)。
+逆転の判定、打ち消しの余裕、加速度の制限、S 字、向きのずれでの絞り方、向きが変わる速さ、喧嘩率を確かめている。
+`colcon test` では cpplint (下の「コード規約」) も回る。
+
+## コード規約
+
+### C++: Google C++ Style Guide に従う
+https://google.github.io/styleguide/cppguide.html
+
+(2026-12-28 にチームのテンプレート (LLVM 系、インデント4) から切り替えた。このパッケージの `.clang-format` は消し、
+ワークスペース直下の `.clang-format` (Google、`ReflowComments: false`) を使う)
+
+- 書式は clang-format (ルートの `.clang-format`)、規約は cpplint (Google 製、`colcon test` で実行) で確かめる。
+  clang-format は変えたファイルにだけかける (ワークスペースの `AGENTS.md`)
+- よく効くルール:
+  - 命名: 型・関数は `PascalCase`、変数は `snake_case`、クラスのメンバ変数は末尾 `_`、
+    定数は `kPascalCase`、名前空間は `snake_case`
+  - 1行80文字 (cpplint は ament の既定の 100 文字で見る)、インデント2スペース、`public:` は1スペース下げる
+  - `using namespace` は使わない (`using std::chrono_literals::operator""ms;` のように1つずつ)
+  - データを束ねるだけなら `struct` (メンバ末尾 `_` なし)、振る舞いを持つなら `class`
+  - 関数は短く、1つの役割にする。長くなったら名前の付いた関数に分ける
+- このパッケージでの例外:
+  - 拡張子は `.hpp` / `.cpp` (ROS 2 の慣習)。インクルードガードは今の `#pragma once` のまま
+  - 著作権表記のチェック (`legal/copyright`) は、方針が決まるまで外している
+  - **`br_swervedrive` から写した zakinema・matrix (`src/zakinema.cpp`・`src/matrix.cpp`・`zakinema.h`・`matrix.h`) は、
+    元と同じに保つので整形も検査もしない** (`.clang-format-ignore`、`CMakeLists.txt` の `ament_cpplint` のファイルの並び)
+  - **命名はまだ前の書き方 (関数が `snake_case` など) のまま**。書式だけを先に Google に揃えた。直す時は名前だけを変える
+    コミットに分ける (動きを変える変更と混ぜない)
+- コメント: 日本語は空白で区切られず、自動で折り返すと文の途中で切れるので、`ReflowComments: false`。
+  改行は文の切れ目で手で入れる。行末のコメントが長くなるなら行の上に書く

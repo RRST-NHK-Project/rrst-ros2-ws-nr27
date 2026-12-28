@@ -1,0 +1,5 @@
+# br_swervedrive から写したままのファイル(README の「写した時に変えたのは #include のパスだけ」)。整形しない
+src/zakinema.cpp
+src/matrix.cpp
+include/br_swervedrive_extended_edition/zakinema.h
+include/br_swervedrive_extended_edition/matrix.h

@@ -41,7 +41,7 @@ colcon test-result --verbose --test-result-base build/<パッケージ>
 
 ## コードの決まり
 
-- C++ の書式は、そのファイルに一番近い `.clang-format` に従う（ルートは Google、`br_swervedrive/` は LLVM 系のインデント4）。clang-format は変えたファイルにだけかけ、無関係な行を整形し直さない。
+- C++ の書式は、そのファイルに一番近い `.clang-format` に従う（ルートは Google、`br_swervedrive/` は LLVM 系のインデント4。`br_swervedrive_extended_edition/` は 2026-12-28 から Google で、写した zakinema・matrix だけ `.clang-format-ignore` で外す）。clang-format は変えたファイルにだけかけ、無関係な行を整形し直さない。
 - lint は各パッケージの `CMakeLists.txt` で有効になっているもの（`tr_dokusute` は cpplint）を通す。
 - Python（launch ファイルなど）は ament_flake8 と ament_pep257 に従う（シングルクォート、1行99文字、docstring は1行目を空けて書き、要約は `.` で終える）。
 - コメントは日本語で「なぜそうしたか」（不具合・実測値・日付）を書く。物理量には単位を付ける（`[m/s]`、`[rad, 出力軸]`）。
